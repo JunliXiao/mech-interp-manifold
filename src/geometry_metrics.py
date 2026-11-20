@@ -410,12 +410,13 @@ def compute_steering_vector(
 class SteeringHook:
     """
     在推論生成時於指定層注入 Steering Vector：
-        h_l' = h_l + alpha * delta_v
+        base_norm = h_l.norm(dim=-1, keepdim=True).mean()
+        h_l' = h_l + (alpha * base_norm) * delta_v
 
     用法（與 HookManager 搭配）：
-        steering = SteeringHook(delta_v, alpha=1.0, layer_idx=14)
+        steering = SteeringHook(delta_v, alpha=0.15, layer_idx=14)
         with steering.attach(model):
-            outputs = model.generate(...)
+            outputs = model.generate(..., do_sample=False)
     """
 
     def __init__(
@@ -429,7 +430,7 @@ class SteeringHook:
         Parameters
         ----------
         delta_v   : shape [d_model]，由 compute_steering_vector 取得
-        alpha     : 注入係數（論文建議掃描 [0.0, 0.5, 1.0, 1.5, 2.0]）
+        alpha     : 相對注入係數（建議掃描 [0.0, 0.05, 0.10, 0.15, 0.25, 0.40]）
         layer_idx : 要注入的 Transformer Block 層索引
         model     : 可選；若傳入則建構時立即驗證 layer_idx 範圍
         """
@@ -455,7 +456,12 @@ class SteeringHook:
             hidden = output[0] if isinstance(output, (tuple, list)) else output
             # 將 delta_v 移至與 hidden 相同的裝置與 dtype
             dv = delta_v.to(device=hidden.device, dtype=hidden.dtype)
-            hidden_steered = hidden + alpha * dv  # 廣播：[batch, seq, d_model]
+            
+            # 即時計算該層殘差流激活值的平均 L2 範數
+            base_norm = hidden.norm(dim=-1, keepdim=True).mean()
+            # 相對比例縮放注入：h_l' = h_l + (alpha * base_norm) * delta_v
+            hidden_steered = hidden + (alpha * base_norm) * dv  # 廣播：[batch, seq, d_model]
+
             # 若 output 是 tuple，保留其餘元素（如 past_key_values）
             if isinstance(output, (tuple, list)):
                 return (hidden_steered,) + output[1:]
@@ -728,7 +734,7 @@ def evaluate_steering_sweep(
     prompt: str,
     delta_v: torch.Tensor,
     layer_idx: int,
-    alphas: Sequence[float] = (0.0, 0.5, 1.0, 1.5, 2.0),
+    alphas: Sequence[float] = (0.0, 0.05, 0.10, 0.15, 0.25, 0.40),
     max_new_tokens: int = 512,
     device: str = "cuda",
     keywords: Sequence[str] = FUNCTIONAL_JAVA_KEYWORDS,
