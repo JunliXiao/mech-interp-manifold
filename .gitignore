@@ -1,0 +1,78 @@
+# ==========================================
+# 1. Python 3.13 & 虛擬環境產物
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# ==========================================
+# 2. Java 8 (JDK 1.8) 編譯與測試產物
+# ==========================================
+# 避免 verify_corpus.py 呼叫 javac 時留下的位元組碼污染版控
+*.class
+*.jar
+*.war
+*.ear
+hs_err_pid*
+.javac_tmp/
+
+# ==========================================
+# 3. Jupyter Notebook 檢查點與大型輸出控制
+# ==========================================
+.ipynb_checkpoints/
+# 若不想把 Plotly 3D 互動圖表動輒數 MB 的 HTML JSON 塞進 Git 歷史，
+# 建議使用 nbstripout 工具自動清理輸出，或取消下方註解忽略輸出檔：
+# notebooks/*.html
+
+# ==========================================
+# 4. ML 模型權重、張量快取與實驗輸出產物
+# ==========================================
+# 防止誤把數十 GB 的 HF 模型或抽出的 Activation Tensor 推進 Git
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+*.awq
+*.npz
+*.npy
+*.pkl
+*.parquet
+*.h5
+models/
+hf_cache/
+activations_cache/
+outputs/
+results/
+*.png
+*.html
+
+# ==========================================
+# 5. 自動生成之衍生語料 (視需求決定)
+# ==========================================
+# 因為 corpus/debiased/ 可由 sync_debiased_corpus() 100% 確定性重新生成，
+# 建議忽略以保持 Diff 乾淨；若想直接檢視 AST 轉換結果則可註解掉此行
+corpus/debiased/
+
+# ==========================================
+# 6. 作業系統與 IDE / CLI 暫存檔
+# ==========================================
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+.env
+.env.local

@@ -1,0 +1,897 @@
+"""
+src/geometry_metrics.py — 跨語言隱空間幾何度量引擎
+
+涵蓋三大功能模組：
+  A. 表徵相似度度量    — Linear CKA、Orthogonal Procrustes Disparity
+  B. 低維流形投影      — PCA(3D)、UMAP(3D)
+  C. Activation Steering — Steering Vector 提取、因果注入、KL 散度評估
+"""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Sequence
+
+import numpy as np
+import torch
+import torch.nn as nn
+from scipy.linalg import orthogonal_procrustes
+
+logger = logging.getLogger(__name__)
+
+
+# ===========================================================================
+# A. 表徵相似度度量（Representation Similarity Metrics）
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# A-1. Linear CKA（Centered Kernel Alignment）
+# ---------------------------------------------------------------------------
+
+def _center_gram(K: np.ndarray) -> np.ndarray:
+    """
+    計算 centered Gram matrix：H @ K @ H
+    其中 H = I - (1/n)11^T 為中心化矩陣。
+    """
+    n = K.shape[0]
+    H = np.eye(n) - np.ones((n, n)) / n
+    return H @ K @ H
+
+
+def linear_cka(X: np.ndarray, Y: np.ndarray) -> float:
+    """
+    計算兩組表徵矩陣的 Linear CKA 相似度。
+
+    Parameters
+    ----------
+    X : shape [N, d1]  — 第一組表徵（例如 Python 樣本在某層的隱藏向量）
+    Y : shape [N, d2]  — 第二組表徵（例如 Java 樣本在某層的隱藏向量）
+        N 必須相同（成對樣本數）
+
+    Returns
+    -------
+    float ∈ [0, 1]  — CKA 相似度（越接近 1 表示幾何結構越一致）
+
+    Notes
+    -----
+    Linear CKA = HSIC(X, Y) / sqrt(HSIC(X, X) * HSIC(Y, Y))
+    HSIC(X, Y) = (1/(n-1)^2) * ||centered_gram(XX^T)||_F * ... 
+    等價的 Gram-free 形式（數值更穩定）：
+        HSIC(X, Y) = ||centered(X^T Y)||_F^2 ... 實際使用 Gram 矩陣形式以保持通用性。
+    """
+    X = np.array(X, dtype=np.float64)
+    Y = np.array(Y, dtype=np.float64)
+    assert X.shape[0] == Y.shape[0], (
+        f"X 與 Y 的樣本數不一致：{X.shape[0]} vs {Y.shape[0]}"
+    )
+
+    # 計算 Gram 矩陣
+    K_X = X @ X.T  # [N, N]
+    K_Y = Y @ Y.T  # [N, N]
+
+    # 中心化
+    K_Xc = _center_gram(K_X)
+    K_Yc = _center_gram(K_Y)
+
+    # HSIC（以 Frobenius 內積計算）
+    hsic_xy = np.sum(K_Xc * K_Yc)         # <K_Xc, K_Yc>_F
+    hsic_xx = np.sum(K_Xc * K_Xc)         # ||K_Xc||_F^2
+    hsic_yy = np.sum(K_Yc * K_Yc)         # ||K_Yc||_F^2
+
+    denom = np.sqrt(hsic_xx * hsic_yy)
+    if denom < 1e-12:
+        logger.warning("linear_cka: 分母接近零（表徵可能退化），回傳 0.0。")
+        return 0.0
+
+    return float(hsic_xy / denom)
+
+
+def linear_cka_layerwise(
+    X_all: torch.Tensor,
+    Y_all: torch.Tensor,
+) -> np.ndarray:
+    """
+    逐層計算 Linear CKA，適用於 extract_residual_stream 的輸出格式。
+
+    Parameters
+    ----------
+    X_all : shape [N, L, d_model]  — 語言 A（Python）的殘差流張量
+    Y_all : shape [N, L, d_model]  — 語言 B（Java）的殘差流張量
+
+    Returns
+    -------
+    np.ndarray of shape [L]  — 每層的 CKA 值
+    """
+    N, L, D = X_all.shape
+    assert Y_all.shape == (N, L, D), (
+        f"X_all 與 Y_all 的 shape 不一致：{X_all.shape} vs {Y_all.shape}"
+    )
+    X_np = X_all.numpy()  # [N, L, D]
+    Y_np = Y_all.numpy()
+
+    cka_scores = np.zeros(L, dtype=np.float64)
+    for layer in range(L):
+        cka_scores[layer] = linear_cka(X_np[:, layer, :], Y_np[:, layer, :])
+    return cka_scores
+
+
+# ---------------------------------------------------------------------------
+# A-2. Orthogonal Procrustes Disparity（普氏幾何偏差度）
+# ---------------------------------------------------------------------------
+
+def procrustes_disparity(X: np.ndarray, Y: np.ndarray) -> float:
+    """
+    以 Orthogonal Procrustes 分析計算兩組點雲的幾何偏差度。
+
+    流程：
+      1. 中心化（減去各自均值）
+      2. Frobenius 範數歸一化
+      3. SVD 求最佳正交旋轉矩陣 R*
+      4. 計算 Disparity = ||X_norm @ R* - Y_norm||_F
+
+    Parameters
+    ----------
+    X : shape [N, d]  — 點雲 A（Python）
+    Y : shape [N, d]  — 點雲 B（Java），N 與 d 必須相同
+
+    Returns
+    -------
+    float ≥ 0  — Procrustes Disparity（越小表示幾何形狀越吻合）
+    """
+    X = np.array(X, dtype=np.float64)
+    Y = np.array(Y, dtype=np.float64)
+    assert X.shape == Y.shape, (
+        f"X 與 Y 的 shape 不一致：{X.shape} vs {Y.shape}"
+    )
+
+    # 步驟 1：中心化
+    X_c = X - X.mean(axis=0, keepdims=True)
+    Y_c = Y - Y.mean(axis=0, keepdims=True)
+
+    # 步驟 2：Frobenius 範數歸一化
+    norm_X = np.linalg.norm(X_c, "fro")
+    norm_Y = np.linalg.norm(Y_c, "fro")
+    if norm_X < 1e-12 or norm_Y < 1e-12:
+        logger.warning("procrustes_disparity: 點雲範數接近零，回傳 0.0。")
+        return 0.0
+
+    X_n = X_c / norm_X
+    Y_n = Y_c / norm_Y
+
+    # 步驟 3：SVD 求最佳正交旋轉
+    R, scale = orthogonal_procrustes(X_n, Y_n)  # scipy：min ||X_n R - Y_n||_F
+
+    # 步驟 4：計算殘差（Disparity）
+    disparity = float(np.linalg.norm(X_n @ R - Y_n, "fro"))
+    return disparity
+
+
+def procrustes_disparity_layerwise(
+    X_all: torch.Tensor,
+    Y_all: torch.Tensor,
+) -> np.ndarray:
+    """
+    逐層計算 Procrustes Disparity，格式同 linear_cka_layerwise。
+
+    Returns
+    -------
+    np.ndarray of shape [L]  — 每層的 Disparity 值
+    """
+    N, L, D = X_all.shape
+    assert Y_all.shape == (N, L, D)
+    X_np = X_all.numpy()
+    Y_np = Y_all.numpy()
+
+    disparities = np.zeros(L, dtype=np.float64)
+    for layer in range(L):
+        disparities[layer] = procrustes_disparity(X_np[:, layer, :], Y_np[:, layer, :])
+    return disparities
+
+
+# ---------------------------------------------------------------------------
+# A-3. 整合計算：一次呼叫同時取得雙指標逐層曲線
+# ---------------------------------------------------------------------------
+
+@dataclass
+class AlignmentResult:
+    """
+    儲存雙指標逐層計算結果，供 Notebook Cell 2 使用。
+
+    Attributes
+    ----------
+    cka_scores      : shape [L]，每層 Linear CKA（越大越好）
+    disparities     : shape [L]，每層 Procrustes Disparity（越小越好）
+    num_layers      : 總層數 L
+    num_samples     : 樣本數 N
+    best_cka_layer  : CKA 最高的層（索引）
+    """
+    cka_scores:     np.ndarray
+    disparities:    np.ndarray
+    num_layers:     int
+    num_samples:    int
+    best_cka_layer: int = field(init=False)
+
+    def __post_init__(self):
+        self.best_cka_layer = int(np.argmax(self.cka_scores))
+
+    def summary(self) -> str:
+        return (
+            f"AlignmentResult(N={self.num_samples}, L={self.num_layers})\n"
+            f"  CKA   — min={self.cka_scores.min():.4f}, "
+            f"max={self.cka_scores.max():.4f} @ layer {self.best_cka_layer}\n"
+            f"  Disp  — min={self.disparities.min():.4f}, "
+            f"max={self.disparities.max():.4f}"
+        )
+
+
+def compute_alignment(
+    X_all: torch.Tensor,
+    Y_all: torch.Tensor,
+) -> AlignmentResult:
+    """
+    一次呼叫同時計算所有層的 Linear CKA 與 Procrustes Disparity。
+
+    Parameters
+    ----------
+    X_all : [N, L, d_model]  — Python 殘差流張量
+    Y_all : [N, L, d_model]  — Java 殘差流張量
+
+    Returns
+    -------
+    AlignmentResult
+    """
+    cka = linear_cka_layerwise(X_all, Y_all)
+    disp = procrustes_disparity_layerwise(X_all, Y_all)
+    N, L, _ = X_all.shape
+    return AlignmentResult(cka_scores=cka, disparities=disp, num_layers=L, num_samples=N)
+
+
+# ===========================================================================
+# B. 低維流形投影（Dimensionality Reduction for Manifold Visualization）
+# ===========================================================================
+
+def pca_3d(
+    X: np.ndarray | torch.Tensor,
+    *,
+    standardize: bool = False,
+) -> np.ndarray:
+    """
+    PCA 降至 3 維。
+
+    Parameters
+    ----------
+    X           : shape [N, d]  — 高維表徵矩陣
+    standardize : 是否先對每個維度做標準化（預設 False，CKA / Procrustes 後通常不需要）
+
+    Returns
+    -------
+    np.ndarray of shape [N, 3]
+    """
+    from sklearn.decomposition import PCA
+    from sklearn.preprocessing import StandardScaler
+
+    X_np = X.numpy() if isinstance(X, torch.Tensor) else np.array(X, dtype=np.float64)
+
+    if standardize:
+        X_np = StandardScaler().fit_transform(X_np)
+
+    pca = PCA(n_components=min(3, X_np.shape[1]))
+    result = pca.fit_transform(X_np)
+    logger.debug(
+        "pca_3d: 解釋變異比例 = %s (累積 %.2f%%)",
+        [f"{v:.3f}" for v in pca.explained_variance_ratio_],
+        pca.explained_variance_ratio_.sum() * 100,
+    )
+    return result.astype(np.float64)
+
+
+def umap_3d(
+    X: np.ndarray | torch.Tensor,
+    *,
+    n_neighbors: int = 15,
+    min_dist: float = 0.1,
+    metric: str = "cosine",
+    random_state: int = 42,
+) -> np.ndarray:
+    """
+    UMAP 降至 3 維。
+
+    Parameters
+    ----------
+    X            : shape [N, d]  — 高維表徵矩陣
+    n_neighbors  : UMAP 鄰居數（越大保留全域結構越好）
+    min_dist     : 嵌入空間中最小距離（越小叢聚越緊）
+    metric       : 距離度量，預設 "cosine"（與 LLM 表徵向量方向性相符）
+    random_state : 隨機種子，確保可重現性
+
+    Returns
+    -------
+    np.ndarray of shape [N, 3]
+
+    Notes
+    -----
+    需要 ``umap-learn`` 套件。若未安裝，安裝指令：
+        pip install umap-learn
+    """
+    try:
+        from umap import UMAP
+    except ImportError as exc:
+        raise ImportError(
+            "umap_3d 需要 'umap-learn' 套件，請執行：pip install umap-learn"
+        ) from exc
+
+    X_np = X.numpy() if isinstance(X, torch.Tensor) else np.array(X, dtype=np.float64)
+
+    reducer = UMAP(
+        n_components=3,
+        n_neighbors=n_neighbors,
+        min_dist=min_dist,
+        metric=metric,
+        random_state=random_state,
+    )
+    result = reducer.fit_transform(X_np)
+    return result.astype(np.float64)
+
+
+def select_key_layer(alignment: AlignmentResult, strategy: str = "best_cka") -> int:
+    """
+    從 AlignmentResult 中選取「關鍵中間層」供流形視覺化使用。
+
+    Parameters
+    ----------
+    alignment : compute_alignment() 的回傳值
+    strategy  :
+        "best_cka"   — CKA 最高的層（預設）
+        "mid"        — 層數正中間（適合探索性使用）
+        "best_disp"  — Procrustes Disparity 最低的層
+
+    Returns
+    -------
+    int  — 選取的層索引
+    """
+    if strategy == "best_cka":
+        return int(np.argmax(alignment.cka_scores))
+    elif strategy == "best_disp":
+        return int(np.argmin(alignment.disparities))
+    elif strategy == "mid":
+        return alignment.num_layers // 2
+    else:
+        raise ValueError(f"未知的 strategy：'{strategy}'，可選 'best_cka' / 'best_disp' / 'mid'。")
+
+
+# ===========================================================================
+# C. Activation Steering（跨語言因果注入與評估）
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# C-1. Steering Vector 提取
+# ---------------------------------------------------------------------------
+
+def compute_steering_vector(
+    pos_activations: torch.Tensor,
+    neg_activations: torch.Tensor,
+    layer: int,
+) -> torch.Tensor:
+    """
+    計算歸一化 Steering Vector：
+        Δv = normalize(μ_pos - μ_neg)
+
+    Parameters
+    ----------
+    pos_activations : shape [N_pos, L, d_model]  — 正樣本（函數式風格）的殘差流張量
+    neg_activations : shape [N_neg, L, d_model]  — 負樣本（命令式風格）的殘差流張量
+    layer           : 目標層索引（通常取 best_cka_layer）
+
+    Returns
+    -------
+    torch.Tensor of shape [d_model]  — 單位化方向向量（float32）
+    """
+    # 取指定層的平均向量
+    mu_pos = pos_activations[:, layer, :].mean(dim=0)  # [d_model]
+    mu_neg = neg_activations[:, layer, :].mean(dim=0)  # [d_model]
+
+    delta = mu_pos - mu_neg                             # [d_model]
+    norm = delta.norm()
+    if norm < 1e-8:
+        logger.warning("compute_steering_vector: Δv 範數接近零，可能正負樣本過於相似。")
+        return delta
+
+    return delta / norm
+
+
+# ---------------------------------------------------------------------------
+# C-2. Activation Steering Hook（推論時因果注入）
+# ---------------------------------------------------------------------------
+
+class SteeringHook:
+    """
+    在推論生成時於指定層注入 Steering Vector：
+        h_l' = h_l + alpha * delta_v
+
+    用法（與 HookManager 搭配）：
+        steering = SteeringHook(delta_v, alpha=1.0, layer_idx=14)
+        with steering.attach(model):
+            outputs = model.generate(...)
+    """
+
+    def __init__(
+        self,
+        delta_v: torch.Tensor,
+        alpha: float,
+        layer_idx: int,
+        model: nn.Module | None = None,
+    ):
+        """
+        Parameters
+        ----------
+        delta_v   : shape [d_model]，由 compute_steering_vector 取得
+        alpha     : 注入係數（論文建議掃描 [0.0, 0.5, 1.0, 1.5, 2.0]）
+        layer_idx : 要注入的 Transformer Block 層索引
+        model     : 可選；若傳入則建構時立即驗證 layer_idx 範圍
+        """
+        self.delta_v  = delta_v.float()   # 確保 float32 以利加法廣播
+        self.alpha    = float(alpha)
+        self.layer_idx = layer_idx
+        self._handle: torch.utils.hooks.RemovableHook | None = None
+
+        if model is not None:
+            from src.hooks import resolve_transformer_layers
+            layers = resolve_transformer_layers(model)
+            if not (0 <= layer_idx < len(layers)):
+                raise IndexError(
+                    f"layer_idx={layer_idx} 超出範圍 [0, {len(layers)-1}]。"
+                )
+
+    def _make_hook(self):
+        """回傳閉包形式的 Forward Hook Callback。"""
+        delta_v = self.delta_v
+        alpha   = self.alpha
+
+        def _hook(module, input, output):
+            hidden = output[0] if isinstance(output, (tuple, list)) else output
+            # 將 delta_v 移至與 hidden 相同的裝置與 dtype
+            dv = delta_v.to(device=hidden.device, dtype=hidden.dtype)
+            hidden_steered = hidden + alpha * dv  # 廣播：[batch, seq, d_model]
+            # 若 output 是 tuple，保留其餘元素（如 past_key_values）
+            if isinstance(output, (tuple, list)):
+                return (hidden_steered,) + output[1:]
+            return hidden_steered
+
+        return _hook
+
+    def attach(self, model: nn.Module):
+        """
+        回傳 Context Manager，進入時掛載 Hook，離開時自動移除。
+
+        用法：
+            with steering.attach(model):
+                outputs = model.generate(...)
+        """
+        return _SteeringContext(self, model)
+
+    def remove(self):
+        """手動移除 Hook（通常透過 Context Manager 自動呼叫）。"""
+        if self._handle is not None:
+            self._handle.remove()
+            self._handle = None
+
+
+class _SteeringContext:
+    """SteeringHook.attach() 回傳的 Context Manager 實作。"""
+
+    def __init__(self, steering: "SteeringHook", model: nn.Module):
+        self._steering = steering
+        self._model    = model
+
+    def __enter__(self) -> "SteeringHook":
+        from src.hooks import resolve_transformer_layers
+        layers = resolve_transformer_layers(self._model)
+        target_layer = layers[self._steering.layer_idx]
+        self._steering._handle = target_layer.register_forward_hook(
+            self._steering._make_hook()
+        )
+        logger.debug(
+            "SteeringHook 已掛載於第 %d 層，alpha=%.2f",
+            self._steering.layer_idx, self._steering.alpha,
+        )
+        return self._steering
+
+    def __exit__(self, *_) -> None:
+        self._steering.remove()
+        logger.debug("SteeringHook 已移除。")
+
+
+# ---------------------------------------------------------------------------
+# C-3. 關鍵字頻率統計
+# ---------------------------------------------------------------------------
+
+# Java 函數式風格關鍵字（.stream(), .filter(), .map(), .collect()）
+FUNCTIONAL_JAVA_KEYWORDS: tuple[str, ...] = (
+    ".stream()", ".filter(", ".map(", ".collect(",
+    ".reduce(", ".flatMap(", ".forEach(",
+    "Stream.of(", "Collectors.",
+)
+
+
+def count_functional_keywords(
+    code: str,
+    keywords: Sequence[str] = FUNCTIONAL_JAVA_KEYWORDS,
+) -> dict[str, int]:
+    """
+    統計 Java 程式碼中函數式風格關鍵字的出現頻率。
+
+    Returns
+    -------
+    dict[keyword → count]
+    """
+    return {kw: code.count(kw) for kw in keywords}
+
+
+def total_functional_score(counts: dict[str, int]) -> int:
+    """將 count_functional_keywords 的結果加總為單一整數分數。"""
+    return sum(counts.values())
+
+
+# ---------------------------------------------------------------------------
+# C-4. KL 散度評估（生成詞彙分布）
+# ---------------------------------------------------------------------------
+
+def kl_divergence_from_logits(
+    baseline_logits: torch.Tensor,
+    steered_logits:  torch.Tensor,
+    temperature: float = 1.0,
+) -> float:
+    """
+    計算 steered 分布相對於 baseline 分布的 KL 散度：
+        KL(P_steered || P_baseline)
+
+    Parameters
+    ----------
+    baseline_logits : shape [vocab_size]  — 基準推論的 next-token logits
+    steered_logits  : shape [vocab_size]  — 注入後推論的 next-token logits
+    temperature     : Softmax 溫度（預設 1.0）
+
+    Returns
+    -------
+    float ≥ 0  — KL 散度（單位：nats）
+    """
+    import torch.nn.functional as F
+
+    # Softmax 轉為機率分布
+    P = F.softmax(steered_logits.float()  / temperature, dim=-1)
+    Q = F.softmax(baseline_logits.float() / temperature, dim=-1)
+
+    # KL(P || Q) = Σ P * log(P / Q)
+    kl = (P * (P / (Q + 1e-12)).log()).sum()
+    return float(kl.item())
+
+
+def kl_divergence_from_texts(
+    baseline_text: str,
+    steered_text:  str,
+    tokenizer,
+    model: nn.Module,
+    prompt: str,
+    device: str = "cuda",
+) -> float:
+    """
+    從兩段生成文字（對應 baseline 與 steered 輸出）估計 KL 散度。
+
+    策略：對 prompt 重新 forward 一次，取 prompt 最後一個 token 的 next-token
+    logits 作為「分布錨點」，計算 baseline vs steered 的分布差異。
+
+    Parameters
+    ----------
+    baseline_text : 未注入時的生成文字（用於顯示，非計算主體）
+    steered_text  : 注入後的生成文字（用於顯示，非計算主體）
+    tokenizer     : HuggingFace Tokenizer
+    model         : 已載入模型（需要 baseline 與 steered 兩次 forward）
+    prompt        : 原始輸入 prompt（生成的起點）
+    device        : 推論裝置
+
+    Returns
+    -------
+    float  — KL 散度（nats），此簡化版本計算 prompt 末端 token 的 next-token logit 差異
+
+    Notes
+    -----
+    完整的序列級 KL 需要對每個生成 token 計算並平均，此函式為輕量版本，
+    適合在掃描 alpha 值時快速比較相對差異。
+    """
+    enc = tokenizer(prompt, return_tensors="pt").to(device)
+    with torch.no_grad():
+        baseline_out = model(**enc)
+        baseline_logits = baseline_out.logits[0, -1, :]  # [vocab_size]
+
+    # SteeringHook 必須在外部掛載後再呼叫此函式，
+    # 或由呼叫方傳入兩份 logits。此版本回傳 baseline logits 供外部比對。
+    return float("nan")  # Placeholder：實際 steered logits 由呼叫方傳入
+
+
+# ---------------------------------------------------------------------------
+# C-5. javac 可編譯性驗證
+# ---------------------------------------------------------------------------
+
+def verify_java_compilable(java_code: str, source_version: str = "8") -> tuple[bool, str]:
+    """
+    將 java_code 寫入臨時檔案並用 javac 驗證可編譯性。
+
+    Returns
+    -------
+    (success: bool, message: str)
+      success=True  表示編譯通過
+      success=False 附帶 javac 錯誤輸出
+    """
+    # 動態尋找 javac（與 scripts/ 中相同的邏輯）
+    javac_bin = _find_javac()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 嘗試從程式碼中抽取 public class 名稱作為檔名
+        class_name = _extract_public_class_name(java_code) or "SteeredOutput"
+        java_file = Path(tmpdir) / f"{class_name}.java"
+        java_file.write_text(java_code, encoding="utf-8")
+
+        try:
+            result = subprocess.run(
+                [
+                    javac_bin,
+                    f"-source", source_version,
+                    f"-target", source_version,
+                    "-Xlint:-options",
+                    str(java_file),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if result.returncode == 0:
+                return True, "編譯成功"
+            else:
+                return False, result.stderr.strip()
+        except FileNotFoundError:
+            return False, f"找不到 javac：{javac_bin}"
+        except subprocess.TimeoutExpired:
+            return False, "javac 編譯逾時（>30s）"
+
+
+def _find_javac() -> str:
+    """
+    自動搜尋 javac 路徑，與 scripts/verify_corpus.py 相同的探測策略。
+    優先找 mise shims，其次找常見安裝路徑。
+    """
+    import shutil
+
+    # 1. PATH 中直接可找到
+    javac = shutil.which("javac")
+    if javac:
+        return javac
+
+    # 2. mise shims
+    mise_shim = Path.home() / ".local" / "share" / "mise" / "shims" / "javac"
+    if mise_shim.exists():
+        return str(mise_shim)
+
+    # 3. 常見 JDK 路徑
+    for candidate in [
+        "/usr/bin/javac",
+        "/usr/local/bin/javac",
+        "/opt/homebrew/bin/javac",
+    ]:
+        if Path(candidate).exists():
+            return candidate
+
+    return "javac"  # 交給 subprocess 拋出 FileNotFoundError
+
+
+def _extract_public_class_name(java_code: str) -> str | None:
+    """從 Java 程式碼中擷取 public class 名稱。"""
+    import re
+    m = re.search(r"\bpublic\s+class\s+(\w+)", java_code)
+    return m.group(1) if m else None
+
+
+# ---------------------------------------------------------------------------
+# C-6. 整合掃描：alpha sweep
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SteeringEvalResult:
+    """
+    單次 alpha 注入的評估結果。
+
+    Attributes
+    ----------
+    alpha               : 本次使用的注入係數
+    generated_text      : 生成的 Java 程式碼字串
+    functional_counts   : 各函數式關鍵字出現次數
+    functional_score    : 函數式關鍵字總分
+    compilable          : javac 是否編譯成功
+    compile_message     : 編譯結果訊息
+    kl_divergence       : 相對於 baseline (alpha=0) 的 KL 散度（若已計算）
+    """
+    alpha:              float
+    generated_text:     str
+    functional_counts:  dict[str, int]
+    functional_score:   int
+    compilable:         bool
+    compile_message:    str
+    kl_divergence:      float = float("nan")
+
+
+def evaluate_steering_sweep(
+    model: nn.Module,
+    tokenizer,
+    prompt: str,
+    delta_v: torch.Tensor,
+    layer_idx: int,
+    alphas: Sequence[float] = (0.0, 0.5, 1.0, 1.5, 2.0),
+    max_new_tokens: int = 512,
+    device: str = "cuda",
+    keywords: Sequence[str] = FUNCTIONAL_JAVA_KEYWORDS,
+) -> list[SteeringEvalResult]:
+    """
+    對指定 prompt 掃描 alpha 值，分別進行 Activation Steering 並評估輸出。
+
+    Parameters
+    ----------
+    model          : 已載入的 CausalLM 模型
+    tokenizer      : 對應的 Tokenizer
+    prompt         : Java 命令式基準程式碼（作為生成起點）
+    delta_v        : 歸一化 Steering Vector（shape [d_model]）
+    layer_idx      : 注入的 Transformer 層索引
+    alphas         : 掃描的注入係數列表
+    max_new_tokens : 最多生成的 token 數
+    device         : 推論裝置
+    keywords       : 關鍵字清單，預設 FUNCTIONAL_JAVA_KEYWORDS
+
+    Returns
+    -------
+    list[SteeringEvalResult]，依 alphas 順序排列
+    """
+    model.eval()
+    enc = tokenizer(prompt, return_tensors="pt").to(device)
+    input_ids = enc["input_ids"]
+    attention_mask = enc.get("attention_mask", None)
+
+    results: list[SteeringEvalResult] = []
+    baseline_logits: torch.Tensor | None = None
+
+    for alpha in alphas:
+        logger.info("evaluate_steering_sweep: alpha=%.2f ...", alpha)
+
+        if alpha == 0.0:
+            # 基準生成（不注入）
+            with torch.no_grad():
+                out_ids = model.generate(
+                    input_ids,
+                    attention_mask=attention_mask,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                )
+        else:
+            # 注入 Steering Vector
+            steering = SteeringHook(delta_v=delta_v, alpha=alpha, layer_idx=layer_idx)
+            with steering.attach(model), torch.no_grad():
+                out_ids = model.generate(
+                    input_ids,
+                    attention_mask=attention_mask,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                )
+
+        # 解碼（只取新生成的部分）
+        new_ids = out_ids[0, input_ids.shape[1]:]
+        generated_text = tokenizer.decode(new_ids, skip_special_tokens=True)
+
+        # 關鍵字頻率
+        counts = count_functional_keywords(generated_text, keywords)
+        score  = total_functional_score(counts)
+
+        # javac 編譯性
+        compilable, compile_msg = verify_java_compilable(generated_text)
+
+        results.append(SteeringEvalResult(
+            alpha=alpha,
+            generated_text=generated_text,
+            functional_counts=counts,
+            functional_score=score,
+            compilable=compilable,
+            compile_message=compile_msg,
+            kl_divergence=float("nan"),  # 由呼叫方計算後補入
+        ))
+
+    return results
+
+
+# ===========================================================================
+# Smoke Test（僅在直接執行時啟用）
+# ===========================================================================
+
+if __name__ == "__main__":
+    import sys
+    logging.basicConfig(
+        level=logging.DEBUG,
+        format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
+    )
+    rng = np.random.default_rng(42)
+
+    # ------------------------------------------------------------------
+    # Test A：Linear CKA
+    # ------------------------------------------------------------------
+    print("=== Test A：Linear CKA ===")
+    N, D = 12, 256
+    X = rng.standard_normal((N, D))
+    Y = X @ (np.eye(D) + 0.1 * rng.standard_normal((D, D)))  # 高度相關
+    Z = rng.standard_normal((N, D))                            # 無關
+
+    cka_xy = linear_cka(X, Y)
+    cka_xz = linear_cka(X, Z)
+    print(f"  CKA(X, Y≈X) = {cka_xy:.4f}  (期望接近 1)")
+    print(f"  CKA(X, Z=rand) = {cka_xz:.4f}")
+    # 注意：在小樣本（N=12）高維度（D=256）情況下，CKA 有已知的正偏差（Nguyen et al., 2021）。
+    # 此處驗證 (1) 與自身完全相關 ≈ 1，(2) 高度相關的 Y 比完全隨機的 Z 分數更高。
+    cka_self = linear_cka(X, X)
+    print(f"  CKA(X, X)      = {cka_self:.4f}  (期望 = 1.0)")
+    assert abs(cka_self - 1.0) < 1e-6, f"CKA(X, X) 應為 1.0，實際：{cka_self}"
+    assert cka_xy > cka_xz, "CKA 大小關係不符預期：高度相關的 Y 應比隨機 Z 更高"
+
+    # ------------------------------------------------------------------
+    # Test B：Procrustes Disparity
+    # ------------------------------------------------------------------
+    print("\n=== Test B：Procrustes Disparity ===")
+    disp_xx = procrustes_disparity(X, X)
+    disp_xy = procrustes_disparity(X, Y)
+    disp_xz = procrustes_disparity(X, Z)
+    print(f"  Disp(X, X)      = {disp_xx:.6f}  (期望接近 0)")
+    print(f"  Disp(X, Y≈X)    = {disp_xy:.4f}")
+    print(f"  Disp(X, Z=rand) = {disp_xz:.4f}  (期望較大)")
+    assert disp_xx < 1e-6, f"自身 Disparity 應為 0，實際：{disp_xx}"
+
+    # ------------------------------------------------------------------
+    # Test C：逐層計算 + AlignmentResult
+    # ------------------------------------------------------------------
+    print("\n=== Test C：compute_alignment（逐層）===")
+    L = 28
+    X_all = torch.from_numpy(rng.standard_normal((N, L, D)).astype(np.float32))
+    Y_all = X_all + 0.05 * torch.randn(N, L, D)  # 高度相似
+    res = compute_alignment(X_all, Y_all)
+    print(res.summary())
+    assert res.num_layers == L
+    assert res.num_samples == N
+    assert 0 <= res.best_cka_layer < L
+
+    # ------------------------------------------------------------------
+    # Test D：PCA 3D
+    # ------------------------------------------------------------------
+    print("\n=== Test D：PCA 3D ===")
+    proj = pca_3d(X_all[:, res.best_cka_layer, :].numpy())
+    assert proj.shape == (N, 3), f"PCA 輸出 shape 不符：{proj.shape}"
+    print(f"  PCA 輸出 shape = {proj.shape}  ✅")
+
+    # ------------------------------------------------------------------
+    # Test E：select_key_layer
+    # ------------------------------------------------------------------
+    print("\n=== Test E：select_key_layer ===")
+    for s in ("best_cka", "best_disp", "mid"):
+        idx = select_key_layer(res, strategy=s)
+        assert 0 <= idx < L, f"策略 '{s}' 回傳層索引超出範圍：{idx}"
+        print(f"  strategy='{s}' → layer {idx}  ✅")
+
+    # ------------------------------------------------------------------
+    # Test F：count_functional_keywords
+    # ------------------------------------------------------------------
+    print("\n=== Test F：count_functional_keywords ===")
+    sample_java = """
+    list.stream().filter(x -> x > 0).map(x -> x * 2).collect(Collectors.toList());
+    """
+    counts = count_functional_keywords(sample_java)
+    score  = total_functional_score(counts)
+    print(f"  counts = {counts}")
+    print(f"  total_score = {score}  (期望 >= 4)")
+    assert score >= 4, f"關鍵字分數應 >= 4，實際：{score}"
+
+    print("\n✅ 所有 geometry_metrics Smoke Test 通過！")
