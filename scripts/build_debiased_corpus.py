@@ -483,8 +483,9 @@ def compute_sha256(content: str) -> str:
 
 
 def sync_debiased_corpus(
-    parallel_dir: str | Path = "corpus/parallel",
-    debiased_dir: str | Path = "corpus/debiased",
+    corpus_root: str | Path | None = None,
+    parallel_dir: str | Path | None = None,
+    debiased_dir: str | Path | None = None,
     force: bool = False,
     verbose: bool = False,
 ) -> dict[str, Any]:
@@ -493,6 +494,8 @@ def sync_debiased_corpus(
     This function is idempotent and suitable for direct invocation in Jupyter Notebooks.
 
     Args:
+        corpus_root: Path to the root 'corpus/' directory. If provided, overrides
+            default parallel_dir ('corpus_root/parallel') and debiased_dir ('corpus_root/debiased').
         parallel_dir: Path to directory containing 'python_313/' and 'java_8/' source files.
         debiased_dir: Path to output directory where debiased files will be written.
         force: If True, rebuild all files regardless of cached hashes.
@@ -501,8 +504,13 @@ def sync_debiased_corpus(
     Returns:
         dict containing 'synced', 'skipped', 'failed', and 'total' counts.
     """
-    p_path = Path(parallel_dir).resolve()
-    d_path = Path(debiased_dir).resolve()
+    if corpus_root is not None:
+        c_root = Path(corpus_root).resolve()
+        p_path = c_root / "parallel"
+        d_path = c_root / "debiased"
+    else:
+        p_path = Path(parallel_dir or "corpus/parallel").resolve()
+        d_path = Path(debiased_dir or "corpus/debiased").resolve()
 
     py_in = p_path / "python_313"
     java_in = p_path / "java_8"

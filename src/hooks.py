@@ -96,35 +96,44 @@ def find_anchor_token_position(
 
     回傳值為錨點序列**最後一個 token** 的索引（即抽取激活值的目標位置）。
 
+    為了解決 BPE Tokenizer 的換行合併效應（例如 \\n 與前文字元合併導致子序列匹配失敗），
+    搜尋時以 anchor_text.strip()（例如 "# [END_LOGIC_BLOCK]" 或 "// [END_LOGIC_BLOCK]"）
+    以及 "[END_LOGIC_BLOCK]" 作為特徵子序列進行比對。
+
     若找不到錨點，拋出 ValueError。
     """
     # 確保 1D
     ids = input_ids.squeeze(0) if input_ids.dim() == 2 else input_ids
-
-    # 將錨點文字 tokenize（不加 special tokens，避免 BOS 干擾比對）
-    anchor_ids = tokenizer.encode(anchor_text, add_special_tokens=False)
-    if not anchor_ids:
-        raise ValueError(f"錨點 '{anchor_text}' tokenize 後為空序列，請確認 tokenizer 設定。")
-
-    anchor_len = len(anchor_ids)
-    anchor_tensor = torch.tensor(anchor_ids, dtype=ids.dtype)
-
-    # 從後往前掃描，找最後一次出現
     seq_len = ids.size(0)
-    for end_pos in range(seq_len - 1, anchor_len - 2, -1):
-        start_pos = end_pos - anchor_len + 1
-        if start_pos < 0:
-            break
-        if torch.equal(ids[start_pos : end_pos + 1], anchor_tensor):
-            logger.debug(
-                "find_anchor_token_position: 錨點位於 [%d, %d]，回傳 end_pos=%d",
-                start_pos, end_pos, end_pos,
-            )
-            return end_pos
+
+    # 候選搜尋目標（依序比對，去除開頭換行避免 BPE 合併問題）
+    candidates: list[str] = [anchor_text.strip()]
+    if "[END_LOGIC_BLOCK]" not in candidates:
+        candidates.append("[END_LOGIC_BLOCK]")
+
+    for target_str in candidates:
+        target_ids = tokenizer.encode(target_str, add_special_tokens=False)
+        if not target_ids:
+            continue
+
+        target_len = len(target_ids)
+        target_tensor = torch.tensor(target_ids, dtype=ids.dtype)
+
+        # 從後往前掃描，尋找最後一次出現
+        for end_pos in range(seq_len - 1, target_len - 2, -1):
+            start_pos = end_pos - target_len + 1
+            if start_pos < 0:
+                break
+            if torch.equal(ids[start_pos : end_pos + 1], target_tensor):
+                logger.debug(
+                    "find_anchor_token_position: 錨點 '%s' 位於 [%d, %d]，回傳 end_pos=%d",
+                    target_str, start_pos, end_pos, end_pos,
+                )
+                return end_pos
 
     raise ValueError(
         f"在 input_ids（長度={seq_len}）中找不到錨點 '{anchor_text}'。\n"
-        f"錨點 token ids={anchor_ids}"
+        f"嘗試過之特徵目標：{candidates}"
     )
 
 
@@ -247,15 +256,30 @@ def extract_residual_stream(
         for sample_idx, code in enumerate(code_samples):
             logger.info("正在處理樣本 %d/%d ...", sample_idx + 1, num_samples)
 
-            # Tokenize（回傳 input_ids，不截斷 prompt 以免錨點消失；
-            # 但設定 max_length 以防止 OOM）
-            enc = tokenizer(
-                code,
-                return_tensors="pt",
-                truncation=True,
-                max_length=max_length,
-                add_special_tokens=True,
-            )
+            # (a) 確保程式碼末尾先 .rstrip() 再統一加上 "\n\n" + anchor_text.lstrip()
+            clean_anchor = anchor_text.lstrip()
+            code_stripped = code.rstrip()
+            if code_stripped.endswith(clean_anchor):
+                base_code = code_stripped[:-len(clean_anchor)].rstrip()
+                code_formatted = base_code + "\n\n" + clean_anchor
+            else:
+                code_formatted = code_stripped + "\n\n" + clean_anchor
+
+            # (b) 改從左側截斷（truncation_side = 'left'），確保末尾錨點不被截斷
+            original_truncation_side = getattr(tokenizer, "truncation_side", "right")
+            tokenizer.truncation_side = "left"
+
+            try:
+                enc = tokenizer(
+                    code_formatted,
+                    return_tensors="pt",
+                    truncation=True,
+                    max_length=max_length,
+                    add_special_tokens=True,
+                )
+            finally:
+                tokenizer.truncation_side = original_truncation_side
+
             input_ids = enc["input_ids"].to(device)
             attention_mask = enc.get("attention_mask", None)
             if attention_mask is not None:
