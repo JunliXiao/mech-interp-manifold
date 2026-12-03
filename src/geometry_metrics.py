@@ -10,6 +10,7 @@ src/geometry_metrics.py — 跨語言隱空間幾何度量引擎
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -409,12 +410,12 @@ def compute_steering_vector(
 
 class SteeringHook:
     """
-    在推論生成時於指定層注入 Steering Vector：
-        base_norm = h_l.norm(dim=-1, keepdim=True).mean()
+    在推論生成時於指定層注入 Steering Vector（支援單一 float 或 Batch Tensor 廣播）：
+        base_norm = h_l.norm(dim=-1, keepdim=True).mean(dim=1, keepdim=True)  # [B, 1, 1]
         h_l' = h_l + (alpha * base_norm) * delta_v
 
     用法（與 HookManager 搭配）：
-        steering = SteeringHook(delta_v, alpha=0.15, layer_idx=14)
+        steering = SteeringHook(delta_v, alpha=torch.tensor([0.0, 0.15]), layer_idx=14)
         with steering.attach(model):
             outputs = model.generate(..., do_sample=False)
     """
@@ -422,7 +423,7 @@ class SteeringHook:
     def __init__(
         self,
         delta_v: torch.Tensor,
-        alpha: float,
+        alpha: float | torch.Tensor | Sequence[float],
         layer_idx: int,
         model: nn.Module | None = None,
     ):
@@ -430,17 +431,25 @@ class SteeringHook:
         Parameters
         ----------
         delta_v   : shape [d_model]，由 compute_steering_vector 取得
-        alpha     : 相對注入係數（建議掃描 [0.0, 0.05, 0.10, 0.15, 0.25, 0.40]）
+        alpha     : 相對注入係數，支援單一 float 或 shape [B] 的 1D Tensor / Sequence
         layer_idx : 要注入的 Transformer Block 層索引
         model     : 可選；若傳入則建構時立即驗證 layer_idx 範圍
         """
-        self.delta_v  = delta_v.float()   # 確保 float32 以利加法廣播
-        self.alpha    = float(alpha)
+        self.delta_v = delta_v.float()   # 確保 float32 以利加法廣播
+        if isinstance(alpha, torch.Tensor):
+            self.alpha: float | torch.Tensor = alpha.detach().float().view(-1)
+        elif isinstance(alpha, Sequence) and not isinstance(alpha, (str, bytes)):
+            self.alpha = torch.tensor(alpha, dtype=torch.float32)
+        else:
+            self.alpha = float(alpha)
         self.layer_idx = layer_idx
         self._handle: torch.utils.hooks.RemovableHook | None = None
 
         if model is not None:
-            from src.hooks import resolve_transformer_layers
+            try:
+                from src.hooks import resolve_transformer_layers
+            except ImportError:
+                from hooks import resolve_transformer_layers
             layers = resolve_transformer_layers(model)
             if not (0 <= layer_idx < len(layers)):
                 raise IndexError(
@@ -448,7 +457,7 @@ class SteeringHook:
                 )
 
     def _make_hook(self):
-        """回傳閉包形式的 Forward Hook Callback。"""
+        """回傳閉包形式的 Forward Hook Callback（支援 [B, seq_len, d_model] 廣播）。"""
         delta_v = self.delta_v
         alpha   = self.alpha
 
@@ -456,11 +465,16 @@ class SteeringHook:
             hidden = output[0] if isinstance(output, (tuple, list)) else output
             # 將 delta_v 移至與 hidden 相同的裝置與 dtype
             dv = delta_v.to(device=hidden.device, dtype=hidden.dtype)
-            
-            # 即時計算該層殘差流激活值的平均 L2 範數
-            base_norm = hidden.norm(dim=-1, keepdim=True).mean()
-            # 相對比例縮放注入：h_l' = h_l + (alpha * base_norm) * delta_v
-            hidden_steered = hidden + (alpha * base_norm) * dv  # 廣播：[batch, seq, d_model]
+
+            # 針對 batch 內每條序列獨立計算平均 L2 範數 -> shape: [B, 1, 1]
+            base_norm = hidden.norm(dim=-1, keepdim=True).mean(dim=1, keepdim=True)
+            if isinstance(alpha, torch.Tensor):
+                alpha_b = alpha.to(device=hidden.device, dtype=hidden.dtype).view(-1, 1, 1)
+            else:
+                alpha_b = alpha
+
+            # 相對比例縮放注入：h_l' = h_l + (alpha_b * base_norm) * delta_v
+            hidden_steered = hidden + (alpha_b * base_norm) * dv
 
             # 若 output 是 tuple，保留其餘元素（如 past_key_values）
             if isinstance(output, (tuple, list)):
@@ -494,15 +508,23 @@ class _SteeringContext:
         self._model    = model
 
     def __enter__(self) -> "SteeringHook":
-        from src.hooks import resolve_transformer_layers
+        try:
+            from src.hooks import resolve_transformer_layers
+        except ImportError:
+            from hooks import resolve_transformer_layers
         layers = resolve_transformer_layers(self._model)
         target_layer = layers[self._steering.layer_idx]
         self._steering._handle = target_layer.register_forward_hook(
             self._steering._make_hook()
         )
+        alpha_repr = (
+            self._steering.alpha.tolist()
+            if isinstance(self._steering.alpha, torch.Tensor)
+            else f"{self._steering.alpha:.2f}"
+        )
         logger.debug(
-            "SteeringHook 已掛載於第 %d 層，alpha=%.2f",
-            self._steering.layer_idx, self._steering.alpha,
+            "SteeringHook 已掛載於第 %d 層，alpha=%s",
+            self._steering.layer_idx, alpha_repr,
         )
         return self._steering
 
@@ -523,18 +545,25 @@ FUNCTIONAL_JAVA_KEYWORDS: tuple[str, ...] = (
 )
 
 
+def strip_java_comments(code: str) -> str:
+    """移除 Java 單行註解（//...）與多行註解（/*...*/），防止註解內容刷高關鍵字分數。"""
+    no_block = re.sub(r"/\*[\s\S]*?\*/", "", code)
+    return re.sub(r"//.*", "", no_block)
+
+
 def count_functional_keywords(
     code: str,
     keywords: Sequence[str] = FUNCTIONAL_JAVA_KEYWORDS,
 ) -> dict[str, int]:
     """
-    統計 Java 程式碼中函數式風格關鍵字的出現頻率。
+    先剝除 Java 註解，再統計函數式風格關鍵字的出現頻率（杜絕純註解假陽性）。
 
     Returns
     -------
     dict[keyword → count]
     """
-    return {kw: code.count(kw) for kw in keywords}
+    clean_code = strip_java_comments(code)
+    return {kw: clean_code.count(kw) for kw in keywords}
 
 
 def total_functional_score(counts: dict[str, int]) -> int:
@@ -622,21 +651,66 @@ def kl_divergence_from_texts(
 # C-5. javac 可編譯性驗證
 # ---------------------------------------------------------------------------
 
+def truncate_at_class_close(full_code: str) -> str:
+    """
+    大括號深度追蹤器（Brace-matching truncator）：
+    從 full_code 開頭追蹤 { 與 } 層級（略過字串字面量與註解內的大括號），
+    當外層 class 的最後一個 } 閉合時立即截斷後方多餘文字。
+    """
+    depth = 0
+    entered = False
+    i = 0
+    n = len(full_code)
+    while i < n:
+        ch = full_code[i]
+        # 略過單行註解
+        if ch == "/" and i + 1 < n and full_code[i + 1] == "/":
+            nl = full_code.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        # 略過多行註解
+        if ch == "/" and i + 1 < n and full_code[i + 1] == "*":
+            end = full_code.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        # 略過字串或字元字面量
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if full_code[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if full_code[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+            entered = True
+        elif ch == "}":
+            depth -= 1
+            if entered and depth == 0:
+                return full_code[: i + 1]
+        i += 1
+    return full_code
+
+
 def verify_java_compilable(java_code: str, source_version: str = "8") -> tuple[bool, str]:
     """
     將 java_code 寫入臨時檔案並用 javac 驗證可編譯性。
+    除檢查 returncode == 0 外，必須確認實際產生 .class 檔案，防止空檔案或純註解假陽性。
 
     Returns
     -------
     (success: bool, message: str)
-      success=True  表示編譯通過
-      success=False 附帶 javac 錯誤輸出
+      success=True  表示編譯通過且產生 .class
+      success=False 附帶 javac 錯誤輸出或缺失 .class 說明
     """
-    # 動態尋找 javac（與 scripts/ 中相同的邏輯）
     javac_bin = _find_javac()
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        # 嘗試從程式碼中抽取 public class 名稱作為檔名
         class_name = _extract_public_class_name(java_code) or "SteeredOutput"
         java_file = Path(tmpdir) / f"{class_name}.java"
         java_file.write_text(java_code, encoding="utf-8")
@@ -645,8 +719,8 @@ def verify_java_compilable(java_code: str, source_version: str = "8") -> tuple[b
             result = subprocess.run(
                 [
                     javac_bin,
-                    f"-source", source_version,
-                    f"-target", source_version,
+                    "-source", source_version,
+                    "-target", source_version,
                     "-Xlint:-options",
                     str(java_file),
                 ],
@@ -655,13 +729,77 @@ def verify_java_compilable(java_code: str, source_version: str = "8") -> tuple[b
                 timeout=30,
             )
             if result.returncode == 0:
-                return True, "編譯成功"
-            else:
-                return False, result.stderr.strip()
+                class_files = list(Path(tmpdir).glob("*.class"))
+                if len(class_files) > 0:
+                    return True, "編譯成功"
+                return False, "編譯失敗：javac 未產生任何 .class 檔案（可能為空檔案或純註解）"
+            return False, result.stderr.strip()
         except FileNotFoundError:
             return False, f"找不到 javac：{javac_bin}"
         except subprocess.TimeoutExpired:
             return False, "javac 編譯逾時（>30s）"
+
+
+def verify_java_batch_compilable(
+    java_codes: Sequence[str],
+    source_version: str = "8",
+) -> list[tuple[bool, str]]:
+    """
+    將同一 Prompt 的 K 份完整 Java 程式碼各自替換為獨立類別名（SteeredOut_0 ~ SteeredOut_{K-1}），
+    於同一個 TemporaryDirectory 內僅啟動一次 javac 批次編譯。
+    若整批編譯失敗，再退回逐檔 verify_java_compilable 以精確定位各 alpha 的錯誤訊息。
+    """
+    if not java_codes:
+        return []
+
+    javac_bin = _find_javac()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        java_files: list[Path] = []
+        class_names: list[str] = []
+
+        for idx, code in enumerate(java_codes):
+            cname = f"SteeredOut_{idx}"
+            class_names.append(cname)
+            # 將第一個 class <name> 替換為獨立類別名，避免同目錄編譯衝突
+            renamed = re.sub(
+                r"\b((?:public\s+)?class\s+)\w+",
+                rf"\g<1>{cname}",
+                code,
+                count=1,
+            )
+            jfile = tmp_path / f"{cname}.java"
+            jfile.write_text(renamed, encoding="utf-8")
+            java_files.append(jfile)
+
+        try:
+            result = subprocess.run(
+                [
+                    javac_bin,
+                    "-source", source_version,
+                    "-target", source_version,
+                    "-Xlint:-options",
+                    *[str(f) for f in java_files],
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if result.returncode == 0:
+                outcomes: list[tuple[bool, str]] = []
+                for cname in class_names:
+                    if (tmp_path / f"{cname}.class").exists():
+                        outcomes.append((True, "編譯成功"))
+                    else:
+                        outcomes.append((False, f"編譯失敗：未產生 {cname}.class"))
+                return outcomes
+        except FileNotFoundError:
+            return [(False, f"找不到 javac：{javac_bin}")] * len(java_codes)
+        except subprocess.TimeoutExpired:
+            pass
+
+    # 批次編譯失敗時退回逐檔驗證，精確取得每份程式碼的報錯訊息
+    return [verify_java_compilable(code, source_version=source_version) for code in java_codes]
 
 
 def _find_javac() -> str:
@@ -735,22 +873,22 @@ def evaluate_steering_sweep(
     delta_v: torch.Tensor,
     layer_idx: int,
     alphas: Sequence[float] = (0.0, 0.05, 0.10, 0.15, 0.25, 0.40),
-    max_new_tokens: int = 512,
+    max_new_tokens: int = 160,
     device: str = "cuda",
     keywords: Sequence[str] = FUNCTIONAL_JAVA_KEYWORDS,
 ) -> list[SteeringEvalResult]:
     """
-    對指定 prompt 掃描 alpha 值，分別進行 Activation Steering 並評估輸出。
+    對指定 prompt 以單次 Batch 推論掃描所有 alpha 值，並批次進行去註解計分與 javac 驗證。
 
     Parameters
     ----------
     model          : 已載入的 CausalLM 模型
     tokenizer      : 對應的 Tokenizer
-    prompt         : Java 命令式基準程式碼（作為生成起點）
+    prompt         : Java 8 開放式方法前綴 Prompt（結尾停在 '{'）
     delta_v        : 歸一化 Steering Vector（shape [d_model]）
     layer_idx      : 注入的 Transformer 層索引
     alphas         : 掃描的注入係數列表
-    max_new_tokens : 最多生成的 token 數
+    max_new_tokens : 最多生成的 token 數（預設 160）
     device         : 推論裝置
     keywords       : 關鍵字清單，預設 FUNCTIONAL_JAVA_KEYWORDS
 
@@ -763,51 +901,66 @@ def evaluate_steering_sweep(
     input_ids = enc["input_ids"]
     attention_mask = enc.get("attention_mask", None)
 
+    K = len(alphas)
+    if K == 0:
+        return []
+
+    pad_token_id = (
+        tokenizer.pad_token_id
+        if getattr(tokenizer, "pad_token_id", None) is not None
+        else tokenizer.eos_token_id
+    )
+
+    # 複製成 [K, seq_len] batch，單次呼叫 model.generate() 同時完成所有 alpha 推論
+    batch_input_ids = input_ids.repeat(K, 1)
+    batch_attention_mask = attention_mask.repeat(K, 1) if attention_mask is not None else None
+    alpha_tensor = torch.tensor(alphas, dtype=torch.float32)
+
+    logger.info("evaluate_steering_sweep: 單次 Batch 推論 K=%d, alphas=%s ...", K, list(alphas))
+    steering = SteeringHook(delta_v=delta_v, alpha=alpha_tensor, layer_idx=layer_idx)
+    with steering.attach(model), torch.no_grad():
+        out_ids = model.generate(
+            batch_input_ids,
+            attention_mask=batch_attention_mask,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            pad_token_id=pad_token_id,
+        )
+
+    prompt_len = input_ids.shape[1]
+    generated_texts: list[str] = []
+    full_codes: list[str] = []
+    counts_list: list[dict[str, int]] = []
+    scores_list: list[int] = []
+
+    for i in range(K):
+        raw_gen = tokenizer.decode(out_ids[i, prompt_len:], skip_special_tokens=True)
+        # 拼接完整類別並於外層 class 閉合處截斷尾部多餘文字
+        full_code = truncate_at_class_close(prompt + raw_gen)
+        trimmed_gen = full_code[len(prompt):]
+
+        counts = count_functional_keywords(trimmed_gen, keywords)
+        score = total_functional_score(counts)
+
+        generated_texts.append(trimmed_gen)
+        full_codes.append(full_code)
+        counts_list.append(counts)
+        scores_list.append(score)
+
+    # 單次 javac 批次編譯驗證（含 .class 產物檢查）
+    compile_outcomes = verify_java_batch_compilable(full_codes)
+
     results: list[SteeringEvalResult] = []
-    baseline_logits: torch.Tensor | None = None
-
-    for alpha in alphas:
-        logger.info("evaluate_steering_sweep: alpha=%.2f ...", alpha)
-
-        if alpha == 0.0:
-            # 基準生成（不注入）
-            with torch.no_grad():
-                out_ids = model.generate(
-                    input_ids,
-                    attention_mask=attention_mask,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=False,
-                )
-        else:
-            # 注入 Steering Vector
-            steering = SteeringHook(delta_v=delta_v, alpha=alpha, layer_idx=layer_idx)
-            with steering.attach(model), torch.no_grad():
-                out_ids = model.generate(
-                    input_ids,
-                    attention_mask=attention_mask,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=False,
-                )
-
-        # 解碼（只取新生成的部分）
-        new_ids = out_ids[0, input_ids.shape[1]:]
-        generated_text = tokenizer.decode(new_ids, skip_special_tokens=True)
-
-        # 關鍵字頻率
-        counts = count_functional_keywords(generated_text, keywords)
-        score  = total_functional_score(counts)
-
-        # javac 編譯性
-        compilable, compile_msg = verify_java_compilable(generated_text)
-
+    for i, alpha in enumerate(alphas):
+        compilable, compile_msg = compile_outcomes[i]
         results.append(SteeringEvalResult(
-            alpha=alpha,
-            generated_text=generated_text,
-            functional_counts=counts,
-            functional_score=score,
+            alpha=float(alpha),
+            generated_text=generated_texts[i],
+            functional_counts=counts_list[i],
+            functional_score=scores_list[i],
             compilable=compilable,
             compile_message=compile_msg,
-            kl_divergence=float("nan"),  # 由呼叫方計算後補入
+            kl_divergence=float("nan"),
         ))
 
     return results
@@ -888,16 +1041,81 @@ if __name__ == "__main__":
         print(f"  strategy='{s}' → layer {idx}  ✅")
 
     # ------------------------------------------------------------------
-    # Test F：count_functional_keywords
+    # Test F：count_functional_keywords（含去註解防假陽性測試）
     # ------------------------------------------------------------------
-    print("\n=== Test F：count_functional_keywords ===")
+    print("\n=== Test F：count_functional_keywords（含去註解）===")
     sample_java = """
+    // list.stream().filter(x -> x > 0).map(x -> x * 2).collect(Collectors.toList());
+    /* .stream().filter().map().collect() */
     list.stream().filter(x -> x > 0).map(x -> x * 2).collect(Collectors.toList());
     """
     counts = count_functional_keywords(sample_java)
     score  = total_functional_score(counts)
     print(f"  counts = {counts}")
-    print(f"  total_score = {score}  (期望 >= 4)")
-    assert score >= 4, f"關鍵字分數應 >= 4，實際：{score}"
+    print(f"  total_score = {score}  (期望 = 5，註解內不應計分)")
+    assert score == 5, f"去註解後關鍵字分數應為 5，實際：{score}"
+
+    comment_only_java = "// .stream().filter().map().collect(Collectors.toList())\n/* .stream() */"
+    assert total_functional_score(count_functional_keywords(comment_only_java)) == 0, "純註解應計 0 分"
+    print("  去註解假陽性防護測試通過  ✅")
+
+    # ------------------------------------------------------------------
+    # Test G：truncate_at_class_close 與 verify_java_compilable(.class 檢查)
+    # ------------------------------------------------------------------
+    print("\n=== Test G：Brace-matching 截斷與 .class 產物檢查 ===")
+    noisy_java = """class Demo {
+    public static int f() {
+        String s = "}";
+        return 1;
+    }
+}
+Here is an explanation outside the class: .stream().filter()
+"""
+    truncated = truncate_at_class_close(noisy_java)
+    assert truncated.endswith("}"), f"應在外層 class 閉合處截斷：{truncated!r}"
+    assert "explanation" not in truncated
+    ok_real, msg_real = verify_java_compilable(truncated)
+    assert ok_real, f"合法類別應編譯通過：{msg_real}"
+
+    ok_empty, msg_empty = verify_java_compilable("// just a comment\n/* nothing */")
+    assert not ok_empty, "純註解無 .class 產物應判定 compilable=False"
+    print(f"  純註解攔截訊息：{msg_empty}  ✅")
+
+    batch_res = verify_java_batch_compilable([truncated, "// empty comment"])
+    assert batch_res[0][0] is True and batch_res[1][0] is False, f"批次編譯結果不符：{batch_res}"
+    print("  批次編譯回退檢查通過  ✅")
+
+    # ------------------------------------------------------------------
+    # Test H：Batch SteeringHook 廣播測試
+    # ------------------------------------------------------------------
+    print("\n=== Test H：Batch SteeringHook 廣播 ===")
+    class _DummyLayer(nn.Module):
+        def forward(self, x):
+            return (x, None)
+
+    class _DummyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([_DummyLayer() for _ in range(2)])
+
+    dummy_model = _DummyModel()
+    dv = torch.ones(8)
+    dv = dv / dv.norm()
+    alphas_t = torch.tensor([0.0, 0.25], dtype=torch.float32)
+    sh = SteeringHook(delta_v=dv, alpha=alphas_t, layer_idx=1, model=dummy_model)
+
+    h_in = torch.stack([
+        torch.full((4, 8), 2.0),
+        torch.full((4, 8), 4.0),
+    ], dim=0)  # [2, 4, 8]
+    with sh.attach(dummy_model):
+        h_out, _ = dummy_model.model.layers[1](h_in)
+
+    bn = h_in.norm(dim=-1, keepdim=True).mean(dim=1, keepdim=True)  # [2, 1, 1]
+    expected_out = h_in + (alphas_t.view(-1, 1, 1) * bn) * dv
+    assert torch.allclose(h_out[0], h_in[0]), "alpha=0.0 應無任何干預"
+    assert torch.allclose(h_out, expected_out), "Batch 廣播計算結果不符預期"
+    print("  Batch SteeringHook 廣播測試通過  ✅")
 
     print("\n✅ 所有 geometry_metrics Smoke Test 通過！")

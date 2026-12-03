@@ -147,17 +147,23 @@ class HookManager:
 
     使用 with 語法確保 Hook 一定被移除，不汙染後續推論：
 
-        with HookManager(model) as hm:
-            activations = hm.capture()  # 在 with 區塊內進行前向傳播
+        with HookManager(model, target_pos=-1) as hm:
+            _ = model(...)
+            activations = hm.get_layer_activations()
         # 離開 with 後 hooks 自動全部移除
     """
 
-    def __init__(self, model: nn.Module):
+    def __init__(self, model: nn.Module, target_pos: int | None = None):
         self.model = model
         self.layers: nn.ModuleList = resolve_transformer_layers(model)
+        self.target_pos: int | None = target_pos
         self._handles: list[torch.utils.hooks.RemovableHook] = []
-        # 每次 forward pass 收集的激活值：list of [d_model]
+        # 每次 forward pass 收集的激活值：list of [batch, d_model] 或 [batch, seq_len, d_model]
         self._layer_activations: list[torch.Tensor | None] = []
+
+    def set_target_pos(self, target_pos: int | None) -> None:
+        """動態更新 Hook 內部直接切片的 token 位置（支援單一 int 或 -1）。"""
+        self.target_pos = target_pos
 
     def __enter__(self) -> "HookManager":
         self._register_hooks()
@@ -180,8 +186,12 @@ class HookManager:
                 def _hook(module, input, output):
                     # HuggingFace 的 transformer block 回傳 tuple；第 0 個元素是 hidden state
                     hidden = output[0] if isinstance(output, (tuple, list)) else output
-                    # 立即 detach 並移至 CPU，避免 GPU 記憶體堆積
-                    self._layer_activations[idx] = hidden.detach().cpu()
+                    # 若指定 target_pos，直接在 GPU 切片後再 detach().cpu()，大幅減少記憶體搬運
+                    if self.target_pos is not None:
+                        sliced = hidden[:, self.target_pos, :].detach().cpu()  # [batch, d_model]
+                    else:
+                        sliced = hidden.detach().cpu()  # [batch, seq_len, d_model]
+                    self._layer_activations[idx] = sliced
                 return _hook
 
             handle = layer.register_forward_hook(_make_hook(layer_idx))
@@ -217,105 +227,127 @@ def extract_residual_stream(
     code_samples: list[str],
     anchor_text: str = DEFAULT_ANCHOR,
     device: str = "cuda",
-    batch_size: int = 1,
+    batch_size: int = 8,
     max_length: int = 4096,
 ) -> torch.Tensor:
     """
     抽取 ``code_samples`` 中每個樣本在每一層 Transformer Block 的
     Post-MLP Residual Stream 隱藏向量（Anchor Token 位置）。
 
+    採用 Left-padding Batching 與 Hook 內部直接切片（``hidden[:, -1, :]``），
+    顯著降低 GPU→CPU 搬運量並提升吞吐量。
+
     Parameters
     ----------
     model        : 已載入至 device 的 HuggingFace CausalLM 模型（bfloat16）。
     tokenizer    : 對應的 HuggingFace Tokenizer。
-    code_samples : N 個程式碼字串（每個字串結尾需含有 anchor_text）。
+    code_samples : N 個程式碼字串（每個字串結尾需含有或將被附加 anchor_text）。
     anchor_text  : 錨點標記，預設為 Java 語料標記；Python 語料請傳入 ANCHOR_PYTHON。
     device       : 推論裝置，預設 "cuda"。
-    batch_size   : 目前僅支援 1（逐樣本處理）；保留參數供未來批次化擴充。
+    batch_size   : 批次大小，預設 8。
     max_length   : Tokenizer 截斷上限（token 數）。
 
     Returns
     -------
     torch.Tensor of shape [N, num_layers, d_model]，dtype=torch.float32（已從 bfloat16 轉換）。
     """
-    if batch_size != 1:
-        raise NotImplementedError("目前 extract_residual_stream 僅支援 batch_size=1；批次化版本待實作。")
+    if batch_size < 1:
+        raise ValueError(f"batch_size 必須 >= 1，收到：{batch_size}")
 
     model.eval()
     num_samples = len(code_samples)
+    if num_samples == 0:
+        raise ValueError("code_samples 不可為空。")
 
     # 先解析層數，取得 num_layers（也順便驗證模型結構）
     layers = resolve_transformer_layers(model)
     num_layers = len(layers)
 
-    # 預先分配結果張量（float32，以利後續數值運算）
-    # 由 d_model 由第一個樣本的激活值推斷
-    result_tensors: list[torch.Tensor] = []
+    # 預先統一格式化所有樣本，確保末尾必為 "\n\n" + anchor_text.lstrip()
+    clean_anchor = anchor_text.lstrip()
+    formatted_samples: list[str] = []
+    for code in code_samples:
+        code_stripped = code.rstrip()
+        if code_stripped.endswith(clean_anchor):
+            base_code = code_stripped[: -len(clean_anchor)].rstrip()
+            formatted_samples.append(base_code + "\n\n" + clean_anchor)
+        else:
+            formatted_samples.append(code_stripped + "\n\n" + clean_anchor)
 
-    with HookManager(model) as hm, torch.no_grad():
-        for sample_idx, code in enumerate(code_samples):
-            logger.info("正在處理樣本 %d/%d ...", sample_idx + 1, num_samples)
+    # 暫存並設定 tokenizer 為 Left-padding / Left-truncation，確保所有樣本錨點位於序列最末端 (-1)
+    original_padding_side = getattr(tokenizer, "padding_side", "right")
+    original_truncation_side = getattr(tokenizer, "truncation_side", "right")
+    original_pad_token_id = getattr(tokenizer, "pad_token_id", None)
+    original_pad_token = getattr(tokenizer, "pad_token", None)
 
-            # (a) 確保程式碼末尾先 .rstrip() 再統一加上 "\n\n" + anchor_text.lstrip()
-            clean_anchor = anchor_text.lstrip()
-            code_stripped = code.rstrip()
-            if code_stripped.endswith(clean_anchor):
-                base_code = code_stripped[:-len(clean_anchor)].rstrip()
-                code_formatted = base_code + "\n\n" + clean_anchor
-            else:
-                code_formatted = code_stripped + "\n\n" + clean_anchor
+    tokenizer.padding_side = "left"
+    tokenizer.truncation_side = "left"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+        if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
+            tokenizer.pad_token = tokenizer.eos_token
 
-            # (b) 改從左側截斷（truncation_side = 'left'），確保末尾錨點不被截斷
-            original_truncation_side = getattr(tokenizer, "truncation_side", "right")
-            tokenizer.truncation_side = "left"
+    batch_tensors: list[torch.Tensor] = []
 
-            try:
+    try:
+        with HookManager(model, target_pos=-1) as hm, torch.no_grad():
+            for batch_start in range(0, num_samples, batch_size):
+                batch_end = min(batch_start + batch_size, num_samples)
+                batch_codes = formatted_samples[batch_start:batch_end]
+                logger.info("正在處理樣本 %d~%d / %d ...", batch_start + 1, batch_end, num_samples)
+
                 enc = tokenizer(
-                    code_formatted,
+                    batch_codes,
                     return_tensors="pt",
+                    padding=True,
                     truncation=True,
                     max_length=max_length,
                     add_special_tokens=True,
                 )
-            finally:
-                tokenizer.truncation_side = original_truncation_side
+                input_ids = enc["input_ids"].to(device)
+                attention_mask = enc.get("attention_mask", None)
+                if attention_mask is not None:
+                    attention_mask = attention_mask.to(device)
 
-            input_ids = enc["input_ids"].to(device)
-            attention_mask = enc.get("attention_mask", None)
-            if attention_mask is not None:
-                attention_mask = attention_mask.to(device)
-
-            # 定位錨點 token 位置（在 CPU 上比對 token ids）
-            anchor_pos = find_anchor_token_position(
-                tokenizer, input_ids.squeeze(0).cpu(), anchor_text=anchor_text
-            )
-
-            # Forward pass（hooks 會填充 hm._layer_activations）
-            _ = model(input_ids=input_ids, attention_mask=attention_mask)
-
-            # 取出每層在 anchor_pos 的隱藏向量 → [num_layers, d_model]
-            layer_activations = hm.get_layer_activations()
-
-            sample_vectors: list[torch.Tensor] = []
-            for layer_idx in range(num_layers):
-                act = layer_activations[layer_idx]  # shape: [1, seq_len, d_model]
-                if act is None:
-                    raise RuntimeError(
-                        f"第 {layer_idx} 層的激活值為 None，Forward Hook 未正確觸發。"
+                # 抽樣驗證：Left-padding 下最後一個 token 必須就是錨點的結束位置
+                seq_len = input_ids.size(1)
+                sample_anchor_pos = find_anchor_token_position(
+                    tokenizer, input_ids[0].cpu(), anchor_text=anchor_text
+                )
+                if sample_anchor_pos != seq_len - 1:
+                    raise ValueError(
+                        f"Left-padding 錨點對齊檢查失敗：預期位置 {seq_len - 1}，實際為 {sample_anchor_pos}。"
                     )
-                # 取 anchor position 的向量，轉為 float32
-                vec = act[0, anchor_pos, :].to(torch.float32)  # [d_model]
-                sample_vectors.append(vec)
 
-            # stack → [num_layers, d_model]
-            sample_tensor = torch.stack(sample_vectors, dim=0)
-            result_tensors.append(sample_tensor)
+                # Forward pass（Hook 內部已直接切片 hidden[:, -1, :] 并移至 CPU）
+                _ = model(input_ids=input_ids, attention_mask=attention_mask)
 
-            # 清空本樣本的激活值快取，釋放記憶體
-            hm._layer_activations = [None] * num_layers
+                # 取出每層切片後激活值：[num_layers] 個 [B_cur, d_model]
+                layer_activations = hm.get_layer_activations()
+                layer_list: list[torch.Tensor] = []
+                for layer_idx in range(num_layers):
+                    act = layer_activations[layer_idx]
+                    if act is None:
+                        raise RuntimeError(
+                            f"第 {layer_idx} 層的激活值為 None，Forward Hook 未正確觸發。"
+                        )
+                    layer_list.append(act.to(torch.float32))
 
-    # stack all samples → [N, num_layers, d_model]
-    result = torch.stack(result_tensors, dim=0)
+                # stack → [B_cur, num_layers, d_model]
+                batch_tensor = torch.stack(layer_list, dim=1)
+                batch_tensors.append(batch_tensor)
+
+                # 清空本批次的激活值快取，釋放記憶體
+                hm._layer_activations = [None] * num_layers
+    finally:
+        tokenizer.padding_side = original_padding_side
+        tokenizer.truncation_side = original_truncation_side
+        if original_pad_token_id is None:
+            tokenizer.pad_token_id = None
+            tokenizer.pad_token = original_pad_token
+
+    # cat all batches → [N, num_layers, d_model]
+    result = torch.cat(batch_tensors, dim=0)
     logger.info(
         "extract_residual_stream 完成：shape=%s, dtype=%s",
         tuple(result.shape), result.dtype,
