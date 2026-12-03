@@ -364,6 +364,65 @@ def select_key_layer(alignment: AlignmentResult, strategy: str = "best_cka") -> 
         raise ValueError(f"未知的 strategy：'{strategy}'，可選 'best_cka' / 'best_disp' / 'mid'。")
 
 
+@dataclass
+class PairedHighDMetrics:
+    """
+    成對跨語言高維幾何指標（供 Cell 3 manifold_pairs 輸出與跨模型彙整使用）。
+
+    Attributes
+    ----------
+    cosine_sims     : shape [N]，同題目 Python 與 Java 原始高維向量的餘弦相似度
+    euclidean_dists : shape [N]，同題目 L2 正規化後高維向量的歐氏距離
+    is_top1_nn      : shape [N] (bool)，在所有 Java 樣本中，與該 Python 樣本餘弦相似度最高者是否為同一題目
+    """
+    cosine_sims:     np.ndarray
+    euclidean_dists: np.ndarray
+    is_top1_nn:      np.ndarray
+
+
+def compute_paired_highd_metrics(
+    X_py: np.ndarray | torch.Tensor,
+    X_java: np.ndarray | torch.Tensor,
+) -> PairedHighDMetrics:
+    """
+    計算指定層中，成對 Python 與 Java 原始高維表徵的幾何同構指標：
+      - highd_cosine_sim
+      - highd_euclidean_dist（L2 正規化後）
+      - is_top1_cross_lingual_nn（Top-1 跨語言最近鄰檢索命中）
+
+    Parameters
+    ----------
+    X_py   : shape [N, d] — Python 樣本高維表徵
+    X_java : shape [N, d] — Java 樣本高維表徵（與 X_py 題目順序對齊）
+    """
+    py_np = X_py.detach().cpu().numpy() if isinstance(X_py, torch.Tensor) else np.asarray(X_py)
+    ja_np = X_java.detach().cpu().numpy() if isinstance(X_java, torch.Tensor) else np.asarray(X_java)
+    py_np = py_np.astype(np.float64, copy=False)
+    ja_np = ja_np.astype(np.float64, copy=False)
+    assert py_np.shape == ja_np.shape, (
+        f"X_py 與 X_java shape 不一致：{py_np.shape} vs {ja_np.shape}"
+    )
+
+    py_norms = np.linalg.norm(py_np, axis=1, keepdims=True)
+    ja_norms = np.linalg.norm(ja_np, axis=1, keepdims=True)
+    py_unit = py_np / np.maximum(py_norms, 1e-12)
+    ja_unit = ja_np / np.maximum(ja_norms, 1e-12)
+
+    # N x N 跨語言餘弦相似度矩陣
+    sim_matrix = py_unit @ ja_unit.T
+    cosine_sims = np.diag(sim_matrix).astype(np.float64)
+    euclidean_dists = np.linalg.norm(py_unit - ja_unit, axis=1).astype(np.float64)
+
+    nn_indices = np.argmax(sim_matrix, axis=1)
+    is_top1_nn = (nn_indices == np.arange(py_np.shape[0])).astype(bool)
+
+    return PairedHighDMetrics(
+        cosine_sims=cosine_sims,
+        euclidean_dists=euclidean_dists,
+        is_top1_nn=is_top1_nn,
+    )
+
+
 # ===========================================================================
 # C. Activation Steering（跨語言因果注入與評估）
 # ===========================================================================
@@ -554,16 +613,20 @@ def strip_java_comments(code: str) -> str:
 def count_functional_keywords(
     code: str,
     keywords: Sequence[str] = FUNCTIONAL_JAVA_KEYWORDS,
+    *,
+    strip_comments: bool = True,
 ) -> dict[str, int]:
     """
-    先剝除 Java 註解，再統計函數式風格關鍵字的出現頻率（杜絕純註解假陽性）。
+    統計 Java 函數式風格關鍵字的出現頻率。
+    預設先剝除 Java 註解（strip_comments=True）以杜絕純註解假陽性；
+    若需取得未去註解原始計分，可傳入 strip_comments=False。
 
     Returns
     -------
     dict[keyword → count]
     """
-    clean_code = strip_java_comments(code)
-    return {kw: clean_code.count(kw) for kw in keywords}
+    target_code = strip_java_comments(code) if strip_comments else code
+    return {kw: target_code.count(kw) for kw in keywords}
 
 
 def total_functional_score(counts: dict[str, int]) -> int:
@@ -849,21 +912,56 @@ class SteeringEvalResult:
 
     Attributes
     ----------
-    alpha               : 本次使用的注入係數
-    generated_text      : 生成的 Java 程式碼字串
-    functional_counts   : 各函數式關鍵字出現次數
-    functional_score    : 函數式關鍵字總分
-    compilable          : javac 是否編譯成功
-    compile_message     : 編譯結果訊息
-    kl_divergence       : 相對於 baseline (alpha=0) 的 KL 散度（若已計算）
+    alpha                      : 本次使用的注入係數
+    generated_text             : 生成的 Java 程式碼字串（經外層 class 閉合截斷）
+    functional_counts          : 去註解後各函數式關鍵字出現次數
+    functional_score           : 去註解後函數式關鍵字總分（等同 functional_score_code_only，保留向下相容）
+    compilable                 : javac 是否編譯成功且產出 .class
+    compile_message            : 編譯結果訊息
+    kl_divergence              : 相對於 baseline (alpha=0) 的 KL 散度（若已計算）
+    functional_score_raw       : 未去註解原始計分
+    functional_score_code_only : 剝除單行／多行註解後的純程式碼函數式總分（核心指標）
+    unique_functional_apis     : 去註解後出現的不重複函數式 API 種類數
+    has_class_artifact         : 是否實際生成 .class 檔案
+    generated_tokens           : 實際生成的非 padding token 數量
+    is_truncated               : 是否未遇 EOS 即撞到 max_new_tokens 上限
     """
-    alpha:              float
-    generated_text:     str
-    functional_counts:  dict[str, int]
-    functional_score:   int
-    compilable:         bool
-    compile_message:    str
-    kl_divergence:      float = float("nan")
+    alpha:                      float
+    generated_text:             str
+    functional_counts:          dict[str, int]
+    functional_score:           int
+    compilable:                 bool
+    compile_message:            str
+    kl_divergence:              float = float("nan")
+    functional_score_raw:       int = 0
+    functional_score_code_only: int = 0
+    unique_functional_apis:     int = 0
+    has_class_artifact:         bool = False
+    generated_tokens:           int = 0
+    is_truncated:               bool = False
+
+
+def _measure_generated_tokens(
+    gen_token_ids: Sequence[int],
+    eos_token_ids: set[int],
+    pad_token_id: int | None,
+    max_new_tokens: int,
+) -> tuple[int, bool]:
+    """
+    精確計算 batch 生成結果中單條序列的實際生成 token 數與是否觸發截斷。
+    """
+    hit_eos = False
+    count = 0
+    for tok in gen_token_ids:
+        if tok in eos_token_ids:
+            count += 1
+            hit_eos = True
+            break
+        if pad_token_id is not None and tok == pad_token_id:
+            break
+        count += 1
+    is_truncated = (not hit_eos) and (count >= max_new_tokens)
+    return count, is_truncated
 
 
 def evaluate_steering_sweep(
@@ -928,24 +1026,50 @@ def evaluate_steering_sweep(
         )
 
     prompt_len = input_ids.shape[1]
+    raw_eos = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(raw_eos, (list, tuple, set)):
+        eos_ids = {int(x) for x in raw_eos if x is not None}
+    elif raw_eos is not None:
+        eos_ids = {int(raw_eos)}
+    else:
+        eos_ids = set()
+
     generated_texts: list[str] = []
     full_codes: list[str] = []
     counts_list: list[dict[str, int]] = []
-    scores_list: list[int] = []
+    scores_code_list: list[int] = []
+    scores_raw_list: list[int] = []
+    unique_apis_list: list[int] = []
+    gen_tokens_list: list[int] = []
+    truncated_list: list[bool] = []
 
     for i in range(K):
+        gen_ids = out_ids[i, prompt_len:].tolist()
+        gen_tok_count, is_trunc = _measure_generated_tokens(
+            gen_ids,
+            eos_token_ids=eos_ids,
+            pad_token_id=pad_token_id,
+            max_new_tokens=max_new_tokens,
+        )
         raw_gen = tokenizer.decode(out_ids[i, prompt_len:], skip_special_tokens=True)
         # 拼接完整類別並於外層 class 閉合處截斷尾部多餘文字
         full_code = truncate_at_class_close(prompt + raw_gen)
         trimmed_gen = full_code[len(prompt):]
 
-        counts = count_functional_keywords(trimmed_gen, keywords)
-        score = total_functional_score(counts)
+        counts_code = count_functional_keywords(trimmed_gen, keywords, strip_comments=True)
+        score_code = total_functional_score(counts_code)
+        counts_raw = count_functional_keywords(trimmed_gen, keywords, strip_comments=False)
+        score_raw = total_functional_score(counts_raw)
+        unique_apis = sum(1 for v in counts_code.values() if v > 0)
 
         generated_texts.append(trimmed_gen)
         full_codes.append(full_code)
-        counts_list.append(counts)
-        scores_list.append(score)
+        counts_list.append(counts_code)
+        scores_code_list.append(score_code)
+        scores_raw_list.append(score_raw)
+        unique_apis_list.append(unique_apis)
+        gen_tokens_list.append(gen_tok_count)
+        truncated_list.append(is_trunc)
 
     # 單次 javac 批次編譯驗證（含 .class 產物檢查）
     compile_outcomes = verify_java_batch_compilable(full_codes)
@@ -957,10 +1081,16 @@ def evaluate_steering_sweep(
             alpha=float(alpha),
             generated_text=generated_texts[i],
             functional_counts=counts_list[i],
-            functional_score=scores_list[i],
+            functional_score=scores_code_list[i],
             compilable=compilable,
             compile_message=compile_msg,
             kl_divergence=float("nan"),
+            functional_score_raw=scores_raw_list[i],
+            functional_score_code_only=scores_code_list[i],
+            unique_functional_apis=unique_apis_list[i],
+            has_class_artifact=compilable,
+            generated_tokens=gen_tokens_list[i],
+            is_truncated=truncated_list[i],
         ))
 
     return results
@@ -1117,5 +1247,25 @@ Here is an explanation outside the class: .stream().filter()
     assert torch.allclose(h_out[0], h_in[0]), "alpha=0.0 應無任何干預"
     assert torch.allclose(h_out, expected_out), "Batch 廣播計算結果不符預期"
     print("  Batch SteeringHook 廣播測試通過  ✅")
+
+    # ------------------------------------------------------------------
+    # Test I：compute_paired_highd_metrics 與 _measure_generated_tokens
+    # ------------------------------------------------------------------
+    print("\n=== Test I：高維成對幾何指標與生成 Token 截斷偵測 ===")
+    X_pair = rng.standard_normal((N, D))
+    Y_pair = X_pair + 0.01 * rng.standard_normal((N, D))
+    hd = compute_paired_highd_metrics(X_pair, Y_pair)
+    assert hd.cosine_sims.shape == (N,)
+    assert hd.euclidean_dists.shape == (N,)
+    assert hd.is_top1_nn.shape == (N,)
+    assert hd.is_top1_nn.all(), "高度相似成對樣本應 100% Top-1 NN 命中"
+    assert (hd.cosine_sims > 0.99).all()
+    assert (hd.euclidean_dists < 0.2).all()
+
+    tok_c1, tr1 = _measure_generated_tokens([10, 11, 2, 0, 0], {2}, 0, max_new_tokens=5)
+    assert tok_c1 == 3 and tr1 is False, f"遇 EOS 應非截斷：{(tok_c1, tr1)}"
+    tok_c2, tr2 = _measure_generated_tokens([10, 11, 12, 13, 14], {2}, 0, max_new_tokens=5)
+    assert tok_c2 == 5 and tr2 is True, f"撞上限未遇 EOS 應為截斷：{(tok_c2, tr2)}"
+    print("  高維成對幾何與截斷偵測測試通過  ✅")
 
     print("\n✅ 所有 geometry_metrics Smoke Test 通過！")
