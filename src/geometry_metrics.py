@@ -131,8 +131,10 @@ def procrustes_disparity(X: np.ndarray, Y: np.ndarray) -> float:
     流程：
       1. 中心化（減去各自均值）
       2. Frobenius 範數歸一化
-      3. SVD 求最佳正交旋轉矩陣 R*
-      4. 計算 Disparity = ||X_norm @ R* - Y_norm||_F
+      3. （高維等價加速）當 d > 2N 時，對 [X_n^T, Y_n^T] 執行 Thin-QR 分解取得
+         2N 維共同正交基底 Q，將 X_n, Y_n 投影至低維子空間（[N, 2N]），
+         避開 O(d^3) 的全維度 d×d CPU SVD，數學結果與原空間完全等價。
+      4. SVD 求最佳正交旋轉矩陣 R* 並計算 Disparity = ||X_sub @ R* - Y_sub||_F
 
     Parameters
     ----------
@@ -163,11 +165,18 @@ def procrustes_disparity(X: np.ndarray, Y: np.ndarray) -> float:
     X_n = X_c / norm_X
     Y_n = Y_c / norm_Y
 
-    # 步驟 3：SVD 求最佳正交旋轉
-    R, scale = orthogonal_procrustes(X_n, Y_n)  # scipy：min ||X_n R - Y_n||_F
+    # 步驟 3：高維度（d > 2N）時以 Thin-QR 投影至共同 2N 維正交子空間（數學完全等價）
+    n_samples, dim = X_n.shape
+    if dim > 2 * n_samples:
+        Q, _ = np.linalg.qr(np.hstack([X_n.T, Y_n.T]), mode="reduced")  # [d, 2N]
+        X_sub = X_n @ Q  # [N, 2N]
+        Y_sub = Y_n @ Q  # [N, 2N]
+    else:
+        X_sub, Y_sub = X_n, Y_n
 
-    # 步驟 4：計算殘差（Disparity）
-    disparity = float(np.linalg.norm(X_n @ R - Y_n, "fro"))
+    # 步驟 4：於降維後之等價子空間做 SVD 求最佳正交旋轉並計算殘差（Disparity）
+    R, _ = orthogonal_procrustes(X_sub, Y_sub)  # scipy：min ||X_sub R - Y_sub||_F
+    disparity = float(np.linalg.norm(X_sub @ R - Y_sub, "fro"))
     return disparity
 
 
@@ -1131,9 +1140,9 @@ if __name__ == "__main__":
     assert cka_xy > cka_xz, "CKA 大小關係不符預期：高度相關的 Y 應比隨機 Z 更高"
 
     # ------------------------------------------------------------------
-    # Test B：Procrustes Disparity
+    # Test B：Procrustes Disparity（含 Thin-QR 子空間等價性驗證）
     # ------------------------------------------------------------------
-    print("\n=== Test B：Procrustes Disparity ===")
+    print("\n=== Test B：Procrustes Disparity（含 Thin-QR 等價性）===")
     disp_xx = procrustes_disparity(X, X)
     disp_xy = procrustes_disparity(X, Y)
     disp_xz = procrustes_disparity(X, Z)
@@ -1141,6 +1150,16 @@ if __name__ == "__main__":
     print(f"  Disp(X, Y≈X)    = {disp_xy:.4f}")
     print(f"  Disp(X, Z=rand) = {disp_xz:.4f}  (期望較大)")
     assert disp_xx < 1e-6, f"自身 Disparity 應為 0，實際：{disp_xx}"
+
+    # 與直接全維度 orthogonal_procrustes 數值比對（確保誤差 < 1e-12）
+    Xc = X - X.mean(axis=0, keepdims=True)
+    Yc = Y - Y.mean(axis=0, keepdims=True)
+    Xn, Yn = Xc / np.linalg.norm(Xc, "fro"), Yc / np.linalg.norm(Yc, "fro")
+    R_full, _ = orthogonal_procrustes(Xn, Yn)
+    disp_xy_full = float(np.linalg.norm(Xn @ R_full - Yn, "fro"))
+    diff = abs(disp_xy - disp_xy_full)
+    print(f"  Thin-QR vs 全維度 SVD 誤差 = {diff:.2e}  (期望 < 1e-12)")
+    assert diff < 1e-12, f"Thin-QR 與全維度 Procrustes 誤差過大：{diff}"
 
     # ------------------------------------------------------------------
     # Test C：逐層計算 + AlignmentResult

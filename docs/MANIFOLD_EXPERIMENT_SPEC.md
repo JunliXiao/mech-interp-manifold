@@ -109,6 +109,12 @@ MODEL_PATH = HF_LOCAL_ROOT / TARGET_MODEL_NAME
 - 針對每一層 $l \in [0, L-1]$：
   1. 計算 $X_{\text{Py}}^{(l)}$ 與 $X_{\text{Java}}^{(l)}$ 的 **Linear CKA** 相似度。
   2. 對兩組點雲進行中心化與 Frobenius 範數歸一化後，透過 SVD 求解最佳正交旋轉矩陣 $R^* = \arg\min_{R^T R = I} \Vert{} X_{\text{Py}}^{(l)} R - X_{\text{Java}}^{(l)} \Vert{}_F$，計算 **Procrustes Disparity（普氏幾何偏差度）**。
+- **高維 Orthogonal Procrustes 計算優化（Thin-QR 共同子空間等價投影）**：
+  - **效能瓶頸**：在 LLM 表徵分析中，隱藏維度遠大於樣本數（$d \gg N$，例如 12B 模型 $d = 3840$、24B 模型 $d = 5120$，而樣本數 $N = 12$）。若直接對 $[N, d]$ 矩陣呼叫 `scipy.linalg.orthogonal_procrustes(X_n, Y_n)`，其內部會對 $d \times d$ 矩陣執行完整 CPU SVD，單層複雜度高達 $O(d^3)$（12B 模型 48 層 × 2 組語料共 96 次 SVD 需耗時約 9 分鐘）。
+  - **等價降維推導**：在 `src/geometry_metrics.py` 的 `procrustes_disparity()` 中，當 $d > 2N$ 時，先將歸一化後的點雲轉置水平拼接為 $W = [X_n^\top, Y_n^\top] \in \mathbb{R}^{d \times 2N}$，並執行 Thin-QR 分解 $W = Q U$ 取得 $2N$ 維共同正交基底 $Q \in \mathbb{R}^{d \times 2N}$（滿足 $Q^\top Q = I_{2N}$），再投影為低維座標 $\tilde{X} = X_n Q \in \mathbb{R}^{N \times 2N}$ 與 $\tilde{Y} = Y_n Q \in \mathbb{R}^{N \times 2N}$。
+  - **數學等價性**：由於 $X_n$ 與 $Y_n$ 的所有列向量皆完全落於 $\text{col}(Q)$ 內，有 $X_n = \tilde{X} Q^\top$ 與 $Y_n = \tilde{Y} Q^\top$；正交基底轉換保持 Frobenius 範數及互協方差矩陣 $Y_n^\top X_n = Q(\tilde{Y}^\top \tilde{X})Q^\top$ 的全部非零奇異值完全不變，因此：
+    $$\min_{R \in O(d)} \Vert X_n R - Y_n \Vert_F = \min_{\tilde{R} \in O(2N)} \Vert \tilde{X}\tilde{R} - \tilde{Y} \Vert_F$$
+  - **效益與精度**：每層複雜度由 $O(d^3)$ 降至 $O(dN^2 + N^3)$（12B 模型 Cell 2 由 ~9 分鐘縮短至 <1 秒），且透過殘差範數 $\Vert \tilde{X}\tilde{R}^* - \tilde{Y} \Vert_F$ 直接求值可避免數值相消，與全維度 SVD 誤差小於 $10^{-12}$（當 $d \le 2N$ 時則自動退回直接計算）。
 - 繪製 `Layer 0 -> Layer L` 的雙指標演化曲線（並排比較「原始命名組」與「去識別化命名組」）。
 
 ### Cell 3：實驗三 — 低維流形視覺化與特徵軌道追蹤（PCA / UMAP 3D）
