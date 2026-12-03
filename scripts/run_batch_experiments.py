@@ -2,13 +2,13 @@
 """
 scripts/run_batch_experiments.py — 多模型批次實驗 CLI 入口
 
-範例用法：
-  # 執行預設 5 模型完整批次
-  conda run -n llm-tools python scripts/run_batch_experiments.py
+本腳本之模型根目錄（--hf-root）與執行清單（--models / --model）皆與 Notebook 完全獨立。
+未指定模型清單時會直接報錯提示，不預設執行任何模型。
 
-  # 指定小型模型冒煙測試並加上自訂標籤
+範例用法：
   conda run -n llm-tools python scripts/run_batch_experiments.py \
       --models Qwen3-1.7B Qwen3-4B \
+      --hf-root /data/llm-models/hf \
       --tag smoke_test
 """
 
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -27,30 +28,24 @@ if str(PROJECT_ROOT / "src") not in sys.path:
 
 from src.pipeline import ExperimentConfig, run_batch_experiments  # noqa: E402
 
-DEFAULT_TARGET_MODELS: list[str] = [
-    "Qwen3-1.7B",
-    "Qwen3-4B",
-    "Qwen3-4B-Instruct-2507",
-    "Gemma-3-TAIDE-12b-Chat-2602",
-    "Mistral-Small-24B-Instruct-2501",
-]
-
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="多模型跨語言幾何流形同構性批次實驗執行器",
+        description="多模型跨語言幾何流形同構性批次實驗執行器（需明確指定 --models / --model）",
     )
     parser.add_argument(
         "--models",
+        "--model",
+        dest="models",
         nargs="+",
-        default=DEFAULT_TARGET_MODELS,
-        help="要依序執行的模型資料夾名稱清單（預設為規格書 5 模型清單）",
+        required=True,
+        help="必填：要依序執行的模型資料夾名稱清單（無預設值，例如 --models Qwen3-1.7B Qwen3-4B）",
     )
     parser.add_argument(
         "--hf-root",
         type=Path,
-        default=Path("/data/llm-models/hf"),
-        help="本地 HuggingFace 模型根目錄（預設 /data/llm-models/hf）",
+        default=Path(os.environ.get("HF_LOCAL_ROOT", "/data/llm-models/hf")),
+        help="本地 HuggingFace 模型根目錄（與 Notebook 獨立，預設讀取環境變數 HF_LOCAL_ROOT 或 /data/llm-models/hf）",
     )
     parser.add_argument(
         "--corpus-root",
@@ -111,6 +106,11 @@ def main() -> None:
         format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
     )
     args = parse_args()
+
+    if not args.hf_root.exists():
+        raise FileNotFoundError(
+            f"找不到模型根目錄：{args.hf_root}。請透過 --hf-root 或環境變數 HF_LOCAL_ROOT 指定正確路徑。"
+        )
 
     config = ExperimentConfig(
         hf_local_root=args.hf_root,

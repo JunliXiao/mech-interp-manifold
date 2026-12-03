@@ -1298,8 +1298,11 @@ def run_batch_experiments(
         )
 
     _write_run_config(finished_at=None)
+    print(f"🚀 開始批次實驗 [{resolved_run_id}] | 共 {len(target_models)} 個模型：{list(target_models)}", flush=True)
 
     for idx, model_name in enumerate(target_models, start=1):
+        t0 = datetime.now()
+        print(f"\n[{idx}/{len(target_models)}] ▶ 開始執行模型：{model_name}", flush=True)
         logger.info("=" * 72)
         logger.info("批次進度 [%d/%d]：開始執行模型 %s", idx, len(target_models), model_name)
         logger.info("=" * 72)
@@ -1313,6 +1316,8 @@ def run_batch_experiments(
                 return_figures=False,
             )
             status_by_model[model_name] = "success"
+            elapsed = (datetime.now() - t0).total_seconds()
+            print(f"[{idx}/{len(target_models)}] ✅ 完成：{model_name}（耗時 {elapsed:.1f}s）", flush=True)
             logger.info("✅ 模型 %s 執行完成。", model_name)
         except Exception as exc:
             status_by_model[model_name] = "failed"
@@ -1320,6 +1325,8 @@ def run_batch_experiments(
             err_dir.mkdir(parents=True, exist_ok=True)
             tb_text = traceback.format_exc()
             (err_dir / "error.log").write_text(tb_text, encoding="utf-8")
+            elapsed = (datetime.now() - t0).total_seconds()
+            print(f"[{idx}/{len(target_models)}] ❌ 失敗：{model_name}（耗時 {elapsed:.1f}s，詳見 error.log）：{exc}", flush=True)
             logger.error("❌ 模型 %s 執行失敗（已寫入 error.log，繼續下一個模型）：%s", model_name, exc)
         finally:
             # 離開 run_single_model_pipeline 與 traceback 後再次徹底清空顯存快取

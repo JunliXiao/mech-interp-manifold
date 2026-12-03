@@ -3,7 +3,8 @@ src/hooks.py — 多架構 Transformer 層級解析、Forward Hook 與 Anchor To
 
 支援架構：
   - Qwen2.5 / Qwen3 / Qwen3.5 / Mistral  → model.model.layers
-  - Gemma-3 多模態包裝                     → model.language_model.model.layers
+  - Gemma-3 多模態包裝                     → model.model.language_model.layers
+                                            或 model.language_model.model.layers
                                             或 model.language_model.layers
 """
 
@@ -33,47 +34,34 @@ DEFAULT_ANCHOR = ANCHOR_JAVA               # 預設使用 Java 錨點（也可�
 
 def resolve_transformer_layers(model: nn.Module) -> nn.ModuleList:
     """
-    依序探測以下屬性路徑並回傳 nn.ModuleList：
-      1. model.model.layers               ← Qwen2.5 / Qwen3 / Qwen3.5 / Mistral
-      2. model.language_model.model.layers ← Gemma-3 多模態外殼（標準路徑）
-      3. model.language_model.layers       ← Gemma-3 多模態外殼（備用路徑）
+    依序探測常見 CausalLM / 多模態包裝的 Transformer Block 清單並回傳 nn.ModuleList：
+      1. model.model.layers                        ← Qwen2.5 / Qwen3 / Qwen3.5 / Mistral
+      2. model.model.language_model.layers         ← Gemma-3（transformers 5.x）
+      3. model.model.language_model.model.layers   ← Gemma-3 巢狀外殼（備用）
+      4. model.language_model.model.layers         ← Gemma-3 多模態外殼（舊版）
+      5. model.language_model.layers               ← Gemma-3 多模態外殼（備用）
 
     若皆找不到，拋出 AttributeError 並印出頂層模組結構以利除錯。
     """
-    # 路徑 1：標準 CausalLM（Qwen / Mistral）
-    try:
-        layers = model.model.layers
-        if isinstance(layers, nn.ModuleList):
-            logger.debug("resolve_transformer_layers: 使用 model.model.layers（%d 層）", len(layers))
-            return layers
-    except AttributeError:
-        pass
+    candidate_paths: tuple[tuple[str, ...], ...] = (
+        ("model", "layers"),
+        ("model", "language_model", "layers"),
+        ("model", "language_model", "model", "layers"),
+        ("language_model", "model", "layers"),
+        ("language_model", "layers"),
+    )
+    for path in candidate_paths:
+        cur: object = model
+        for attr in path:
+            cur = getattr(cur, attr, None)
+            if cur is None:
+                break
+        if isinstance(cur, nn.ModuleList):
+            path_str = ".".join(path)
+            logger.debug("resolve_transformer_layers: 使用 %s（%d 層）", path_str, len(cur))
+            return cur
 
-    # 路徑 2：Gemma-3 多模態外殼 — model.language_model.model.layers
-    try:
-        layers = model.language_model.model.layers
-        if isinstance(layers, nn.ModuleList):
-            logger.debug(
-                "resolve_transformer_layers: 使用 model.language_model.model.layers（%d 層）",
-                len(layers),
-            )
-            return layers
-    except AttributeError:
-        pass
-
-    # 路徑 3：Gemma-3 備用 — model.language_model.layers
-    try:
-        layers = model.language_model.layers
-        if isinstance(layers, nn.ModuleList):
-            logger.debug(
-                "resolve_transformer_layers: 使用 model.language_model.layers（%d 層）",
-                len(layers),
-            )
-            return layers
-    except AttributeError:
-        pass
-
-    # 三條路徑均失敗 → 提供可讀的除錯資訊
+    # 所有路徑均失敗 → 提供可讀的除錯資訊
     top_modules = list(model._modules.keys())
     raise AttributeError(
         f"無法解析 Transformer 層級結構。\n"

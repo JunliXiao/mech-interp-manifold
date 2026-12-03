@@ -259,14 +259,16 @@ def pca_3d(
     X: np.ndarray | torch.Tensor,
     *,
     standardize: bool = False,
+    random_state: int = 42,
 ) -> np.ndarray:
     """
     PCA 降至 3 維。
 
     Parameters
     ----------
-    X           : shape [N, d]  — 高維表徵矩陣
-    standardize : 是否先對每個維度做標準化（預設 False，CKA / Procrustes 後通常不需要）
+    X            : shape [N, d]  — 高維表徵矩陣
+    standardize  : 是否先對每個維度做標準化（預設 False，CKA / Procrustes 後通常不需要）
+    random_state : 隨機種子，確保高維度（randomized SVD）時結果完全可重現
 
     Returns
     -------
@@ -280,7 +282,7 @@ def pca_3d(
     if standardize:
         X_np = StandardScaler().fit_transform(X_np)
 
-    pca = PCA(n_components=min(3, X_np.shape[1]))
+    pca = PCA(n_components=min(3, X_np.shape[1]), random_state=random_state)
     result = pca.fit_transform(X_np)
     logger.debug(
         "pca_3d: 解釋變異比例 = %s (累積 %.2f%%)",
