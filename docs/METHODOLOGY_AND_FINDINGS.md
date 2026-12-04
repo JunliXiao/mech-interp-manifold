@@ -82,3 +82,30 @@ $$h_{\text{lang},\,\text{topic}} \approx \mu_{\text{lang}} + v_{\text{topic}}$$
 ### 綜合實證結論
 1. **「檢索最強層 ≠ 最佳因果干預層」**：在 `Mistral-24B` 與 `Qwen2.5-Coder-14B` 上，跨語言同構檢索皆在最末層（`rel_depth = 1.00`）達到峰值，但該層注入向量不是紋絲不動就是語法崩壞；真正能無損切換演算法風格的黃金視窗落在**中層（`rel_depth ≈ 0.40–0.55`）**。
 2. **幾何同構度與因果可控性高度連動**：同構檢索達 `91%–100%` 的 T1 模型展現最高編譯率（`89%–94%`）與最乾淨的跨語言風格遷移；而因領域微調導致同構崩落至 `29%` 的 `TAIDE`，其跨語言 Steering 也同步歸零，完整串聯起「幾何流形結構 → 因果遷移能力」的機制閉環。
+
+---
+
+## 6. Steering 語意保真度驗證：單元測試、題型邊界與概念飽和
+
+僅靠 `javac` 靜態編譯只能確認語法合法，不足以排除「風格關鍵字綁架語意（Style Hacking）」的疑慮。我們進一步對第二輪 7 顆模型全部 735 筆生成結果（其中 536 筆可編譯）執行真實的 Java 單元測試（每題 2–4 組含邊界條件測資與 3 秒逾時防護），得到三項關鍵補充證據：
+
+### 6.1 風格遷移幾乎無損語意（`95.7%` 單元測試通過率）
+在所有**正向 Steering 成功誘發函數式寫法且可編譯**（$\alpha > 0$、`functional_score > 0`、`compilable = True`）的樣本中，高達 **`45 / 47`（`95.7%`）** 通過執行期單元測試：
+- `Qwen3-4B-Instruct-2507`（6/6）、`Llama-3.1-8B-Instruct`（9/9）、`Mistral-Small-24B-Instruct`（3/3）、`Mistral-Small-24B-Base`（5/5）、`gemma-3-12b-it`（6/6）皆為 **`100%`** 通過；`Qwen2.5-Coder-14B-Instruct` 為 **`88.9%`**（16/18）。
+- 在中層 `crossover` 靶點上，`Mistral-Small-24B`（Base & Instruct）從 $\alpha=0.0$ 到 $\alpha=+0.4$ 函數式分數由 `0.00` 躍升至 `1.57` 的同時，單元測試通過率始終維持在 **`85.7%`**（與基準完全持平，零語意損耗）。至於全場 105 / 536 筆「編譯通過但未過測資」的案例，絕大多數源自基準模型本身在邊界條件（如 `null` 過濾或差值正負號）上的既有失誤，而非 Steering 所破壞。
+
+### 6.2 任務適配的選擇性轉換（Task-Appropriate Steering）
+逐題拆解顯示，跨語言風格轉換呈現清晰的題型邊界：
+- **天然具備 Stream 等價寫法的 4 題**（`count_matching_prefixes`、`filter_even_squares`、`sum_positive_numbers`、`transform_string_uppercase`）：中層正向 Steering 能穩定將原本寫 `for` 迴圈的模型轉為完整 `.stream()` 管線（例如 `Mistral-24B-Instruct` 在 L16 一次轉化 3/4 題、`Qwen2.5-Coder-14B` 達 4/4 題）。
+- **具狀態累積、早停或相鄰索引的 3 題**（`find_first_peak_index`、`pairwise_adjacent_diff`、`running_max_drawdown`）：這 3 題在 Java 中天生不適合以 Stream 表達，在 $\alpha \le 0.4$ 下所有模型皆維持 `0` 函數式轉換，展現模型對「不合理風格遷移」的自然語意防禦。
+
+### 6.3 概念飽和（Concept Saturation）的直接定性證據
+當對上述不適合 Stream 的有狀態題目（如 `running_max_drawdown`）施加高強度正向干預（$\alpha = +0.4$）時，模型因找不到合法的函數式 Java 語法出口，激活飽和後會直接退化並洩漏出抽象概念的字面詞彙重複：
+
+```java
+public static double process(List<Double> prices) {
+    return functionalFunctionalFunctionalFunctionalFunctionalFunctionalFunctionalFunc
+```
+
+這類經典的概念飽和退化現象，從反面直接證實：**僅由 Python 正負風格樣本提取的 $\Delta v$，確實精準編碼了獨立於表層語法的「Functional（函數式）」抽象概念**——在有合法語法出口的題目上具象化為正確的 Java Stream 管線，在缺乏出口的題目上過推則直接飽和崩壞為字面概念重複。
+
