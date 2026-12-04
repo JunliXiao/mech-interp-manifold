@@ -1,163 +1,82 @@
-# 實驗設計規格書：跨程式語言隱空間之幾何流形同構性驗證
-**Experiment Specification: Geometric Manifold Isomorphism Across Programming Languages in LLMs**
-
-- **目標執行環境**：NVIDIA DGX Spark (Unified Memory Architecture, `bfloat16` 推論環境)
-- **開發與協作工具**：Antigravity CLI + Jupyter Notebook
-- **核心驗證假說**：幾何流形假說（Geometric Manifold Hypothesis）與結構同構性（Structural Isomorphism）
+# 實驗規格書：跨程式語言隱空間之機制與幾何流形同構性驗證
+**Experiment Specification: Cross-Lingual Mechanistic & Geometric Manifold Isomorphism in LLMs**
 
 ---
 
-## 1. 研究背景與核心假說
+## 1. 研究目的與核心假說
 
-### 1.1 理論動機
-線性表徵假說（Linear Representation Hypothesis, LRH）主張原子概念在語言模型的殘差流（Residual Stream）中表現為一維線性方向；進階的**幾何流形假說**進一步認為，具備連續狀態轉移、層級結構或演算法拓撲的概念，在經過 MLP 層非線性變換並投影回殘差流（Latent Space）後，會組織成具備特定幾何形狀與拓撲結構的低維流形（Manifold）。
+### 1.1 理論背景
+線性表徵假說（Linear Representation Hypothesis, LRH）主張單一語意概念在大型語言模型（LLM）的殘差流（Residual Stream）中表現為線性方向；更進一步的**幾何流形假說（Geometric Manifold Hypothesis）**則認為，具備狀態轉移、資料結構與控制流拓撲的演算法概念，在經過多層注意力機制與 MLP 非線性變換後，會於高維隱空間中組織成具備穩定相對幾何結構的低維流形（Manifold）。
 
-### 1.2 待驗證猜想
-儘管 **Python 3.13** 與 **Java 8** 在表面語法（Syntax）、型別系統宣告與關鍵字上存在顯著差異，但 LLM 之所以能展現極強的跨語言類比與程式碼生成能力，是因為模型在中後層隱空間中剝離了表面語法雜訊，將**計算邏輯等價、資料結構同構的程式映射到了幾何形狀高度一致（甚至重疊）的流形子空間**上。
+### 1.2 核心假說：平行同構流形與語法—語意解耦
+儘管 **Python 3.13**（動態型別、現代語法糖）與 **Java 8**（靜態顯式型別、傳統物件導向樣板）在表面語法、詞彙分佈與型別宣告上差異懸殊，本研究提出並驗證以下兩層假說：
 
----
-
-## 2. 模型配置與多架構相容規範（Model Configuration）
-
-### 2.1 本地 Hugging Face 模型路徑佔位符
-所有程式碼與 Notebook 必須從統一配置區塊讀取本地模型路徑，嚴禁硬編碼單一模型名稱：
-
-```python
-from pathlib import Path
-
-# [USER CONFIG] 請填入 DGX Spark 本地存放 Hugging Face 模型的根目錄與目標模型資料夾名稱
-HF_LOCAL_ROOT = Path("/path/to/your/local/hf_models")  # <-- Placeholder: 修改為實際掛載路徑
-TARGET_MODEL_NAME = "Qwen3.5-4B"                       # <-- Placeholder: 切換目標模型資料夾
-
-# 適用之本地 Causal LM 候選清單（排除 embed / reranker 模型）：
-# - 快速迭代與 Base vs. Instruct 對照: "Qwen3-1.7B", "Qwen3-4B", "Qwen3-4B-Instruct-2507", "Qwen3.5-4B"
-# - 中大型主力架構對照: "Gemma-3-TAIDE-12b-Chat-2602", "Mistral-Small-24B-Instruct-2501"
-# - 大規模量化對照 (僅建議用於只讀觀測): "Qwen2.5-72B-Instruct-AWQ"
-MODEL_PATH = HF_LOCAL_ROOT / TARGET_MODEL_NAME
-```
-
-### 2.2 跨架構 Transformer 層級自動解析器
-由於本地候選模型涵蓋 Qwen3 / Qwen3.5、Mistral 與 Gemma-3（`Gemma3ForConditionalGeneration`），`src/hooks.py` 必須實作動態層級解析函式 `resolve_transformer_layers(model)`，依序探測以下屬性路徑並回傳 `nn.ModuleList`：
-1. `model.model.layers`（適用於標準 Qwen2.5 / Qwen3 / Qwen3.5 / Mistral 架構）
-2. `model.language_model.model.layers` 或 `model.language_model.layers`（適用於 Gemma-3 多模態包裝架構）
-3. 若皆不符合則拋出明確 `AttributeError` 並印出模型頂層模組結構以利除錯。
+1. **假說 H1（結構同構性 / Structural Isomorphism）**：
+   模型在中後層殘差流中，會將計算邏輯等價、資料結構同構的跨語言程式映射到幾何拓撲高度一致的流形上。具體而言，殘差流表徵可分解為可加性的「語言身份分量」與「跨語言共享演算法流形」：
+   $$h_{\text{lang},\,\text{topic}} \approx \mu_{\text{lang}} + v_{\text{topic}}$$
+   即使兩組語言點雲因自回歸生成的語法需求而保留各自的語言中心偏移（$\mu_{\text{Py}} \neq \mu_{\text{Java}}$，形成彼此平行的流形），其內部的演算法相對結構 $v_{\text{topic}}$ 仍呈現高度一對一同構，且該同構性在剝除變數與函式命名（去識別化）後依然成立。
+2. **假說 H2（因果可遷移性 / Causal Transferability）**：
+   若高階程式設計風格（例如「命令式迴圈」對比「宣告式函數式管線」）在隱空間中對應到獨立於特定語言表層語法的共享方向向量 $\Delta v$，則僅由來源語言（Python）提取的風格方向，於目標語言（Java）推論過程的關鍵中間層注入後，應能在維持語法合法與可編譯的前提下，雙向改變目標語言的程式碼實作風格。
 
 ---
 
-## 3. 平行語料庫設計與動態擴充規範（Corpus Engineering Spec）
+## 2. 語料設計與實驗控制原則
 
-本專案採用 **Convention over Configuration（慣例優於配置）** 的目錄結構。所有實驗腳本必須透過動態掃描資料夾取得樣本配對，確保未來新增題目或遷移軸向時，無需修改主程式即可自動納入實驗。
+為避免模型僅靠表面單字重疊或訓練集記憶作弊，本實驗建立三組具嚴格控制變因的語料：
 
-### 3.1 嚴格語言版本限制（Language Version Guardrails）
-語料生成時必須嚴格鎖定目標語言版本特性，**嚴禁混用跨版本語法**：
+### 2.1 平行演算法語料（嚴格跨代語法距離）
+- **版本對比護欄**：刻意拉開兩種語言的語法距離——Python 嚴格採用現代 **Python 3.13** 特性（內建泛型、dataclass、結構化比對等）；Java 嚴格鎖定傳統 **Java 8**（顯式完整型別、POJO、禁用 `var` / `record` / `List.of` 等新語法）。
+- **實務複雜度與等價契約**：涵蓋 12 組具代表性的演算法與設計模式（如最短路徑、LRU 快取、拓撲排序、令牌桶限流、前綴樹、一致性雜湊、訂單狀態機、策略模式、事件匯流排、Merkle 樹、區間合併、遞迴下降詞法分析器），每支程式規模控制在 100–300 行之間，且同一題目的兩種語言實作必須滿足**完全等價的輸入／輸出契約、零副作用與嚴格冪等性**，並全數通過真實直譯器與編譯器執行驗證。
 
-| 維度 | Python 3.13 規範 | Java 8 (JDK 1.8) 規範 |
-| :--- | :--- | :--- |
-| **型別標註** | 必須使用現代內建泛型（如 `list[int]`, `dict[str, float]`, `X \| None`），禁止舊版 `typing.List` / `Optional`。 | 必須顯式宣告完整型別，**嚴禁使用 `var`**（Java 10+ 特性）。 |
-| **集合初始化** | 標準字面量 `[1, 2, 3]`、`{"a": 1}` 或推導式。 | 使用 `Arrays.asList(...)` 或傳統 `new ArrayList<>()`，**嚴禁使用 `List.of()` / `Map.of()`**（Java 9+ 特性）。 |
-| **資料結構定義** | 可使用 `@dataclass(frozen=True)` 或標準 `class`。 | 使用標準 POJO（`private final` 欄位 + 建構子 + Getter），**嚴禁使用 `record`**（Java 14+ 特性）。 |
-| **控制流與非同步** | 可使用 `match / case`、`async / await`（`asyncio`）。 | 使用傳統 `switch` 語句（無箭頭表達式）、`CompletableFuture` 與 Java 8 `Stream` API / Lambda。 |
+### 2.2 去識別化對照組（Debiased Control）
+- 透過抽象語法樹（AST）與詞法層級的自動化轉換，將平行語料中的所有自訂類別名、函式名與變數名替換為無語意代號（保留語言關鍵字與標準庫 API），用以剝離「相同英文單字（如 `dijkstra`、`bucket`、`node`）」帶來的表層詞彙捷徑，檢驗模型是否真正理解底層控制流與資料結構。
 
-### 3.2 規模、正確性與實務忠實度
-1. **程式碼規模**：每個獨立演算法或設計模式的實作長度控制在 **100 至 200 行之間，絕對上限不超過 300 行**（含必要註解與資料結構定義）。
-2. **實務忠實度**：拒絕過於簡化的玩具片段。必須包含完整的邊界條件檢查、異常處理（或錯誤狀態回傳）與清晰的模組劃分。
-3. **執行正確性**：所有程式碼在送入 LLM 抽取激活值前，必須通過 `scripts/verify_corpus.py` 的靜態檢查（行數、禁用語法掃描）與真實執行器驗證（`python3.13` 執行與 `javac -source 8 -target 8` 編譯測試）。
-
-### 3.3 資料規格一致性、無副作用與冪等性（Idempotency）
-1. **統一資料契約（Unified Data Schema）**：同一題目（相同檔名主幹 `<topic_id>`）的 Python 3.13 與 Java 8 實作，其輸入資料結構、內部狀態轉移邏輯、邊界行為與最終輸出格式必須完全等價。
-2. **零副作用（Zero Side Effects）**：嚴禁檔案讀寫（File I/O）、網路請求、標準輸出列印（除非作為純字串回傳）、系統時鐘依賴（`time.now()`）或未指定種子的隨機數（Unseeded Random）。
-3. **嚴格冪等性（Strict Idempotency）**：所有函式與類別方法必須是確定性的（Deterministic），在相同輸入狀態下反覆執行 $N$ 次，皆產生完全相同的輸出結果且不污染外部狀態。
-
-### 3.4 初始語料題庫規劃（支援動態擴充）
-- **目錄 A：基礎平行集（`corpus/parallel/python_313/<topic>.py` 與 `corpus/parallel/java_8/<topic>.java`）**
-  初始建立以下 12 組平行樣本，腳本自動依 `<topic>` 檔名取交集配對：
-  1. `dijkstra_shortest_path`（帶優先佇列的最短路徑演算法）
-  2. `lru_cache`（雙向鏈結串列 + 雜湊表實作之 $O(1)$ 快取淘汰）
-  3. `topological_sort_kahn`（有向無環圖拓撲排序與環檢測）
-  4. `token_bucket_rate_limiter`（基於時間戳記參數傳入的純函數式令牌桶限流器）
-  5. `trie_prefix_tree`（字典樹插入、精確查詢與前綴匹配）
-  6. `consistent_hashing_ring`（一致性雜湊環與虛擬節點映射）
-  7. `state_machine_order_workflow`（電商訂單有限狀態機與合法轉移校驗）
-  8. `strategy_discount_engine`（策略模式實現多層級折扣計算引擎）
-  9. `observer_event_bus`（記憶體內同步事件匯流排與訂閱分發）
-  10. `merkle_tree_verifier`（雜湊樹建構與數據完整性證明驗證）
-  11. `interval_merger`（重疊區間合併與排程衝突檢測）
-  12. `json_ast_tokenizer`（簡易遞迴下降詞法與語法分析器）
-- **目錄 B：去識別化對照組（`corpus/debiased/`）**
-  透過 AST 轉換腳本（Python 內建 `ast` 模組 + Java 詞法替換器），自動讀取 `corpus/parallel/` 並將所有變數名、函式名、類別名替換為無語意代號（如 `fn_01`, `var_a`, `StructX`），排除模型僅依賴「相同英文單字表面匹配」造成的偽高相似度。
-- **目錄 C：可擴充對比特徵集（`corpus/steering/<axis_name>/`）**
-  採用插件式目錄結構，每個遷移軸向（`<axis_name>`）包含三個子目錄：
-  - `source_neg_py313/`（基準風格樣本，例如命令式 `for` 迴圈）
-  - `source_pos_py313/`（目標風格樣本，例如宣告式 `map/filter/reduce` 管線）
-  - `target_prompts_java8/`（待誘導轉換的 Java 8 基準程式碼片段）
-  初始建立 **`imperative_vs_functional`** 軸向（8 對 Python 3.13 對比樣本 + 4 個 Java 8 測試 Prompt），未來新增軸向（如 `sync_vs_async`）只需建立新資料夾，Notebook 會自動列出所有可用軸向供選擇或批次執行。
+### 2.3 跨語言風格對比集與中性生成前綴
+- **來源對比樣本**：於單一來源語言（Python）建立成對的負向（命令式 `for` 迴圈）與正向（宣告式 `map/filter/reduce` 管線）風格樣本，用於提取純淨的跨語言風格方向向量 $\Delta v$。
+- **目標測試前綴**：於目標語言（Java）設計開放式方法前綴（僅提供類別宣告、方法註解與方法簽名至開大括號 `{`，不預寫實作），並嚴格移除任何暗示特定寫法的匯入語句（如 `Collectors` / `stream`），同時涵蓋自然傾向函數式與自然傾向命令式（含索引追蹤、狀態累積、早停條件）的題型，以消除基準輸出鎖死在天花板或地板的偏差。
 
 ---
 
-## 4. 單一 Jupyter Notebook 系統架構藍圖
+## 3. 表徵抽取與三項核心實驗手段
 
-所有實驗整合於單一 Notebook（`notebooks/manifold_isomorphism_lab.ipynb`）中，利用 DGX Spark 的統一記憶體架構，**模型僅載入一次**，各 Cell 共享記憶體中的殘差流張量。
+本實驗透過非侵入式前向掛鉤（Forward Hook），在固定精度的確定性推論下，於每段程式碼末尾附加統一的結構化收斂錨點（Anchor Token），擷取每一層 Transformer Block 輸出後（Post-MLP Residual Stream）的隱藏狀態張量，進而串聯以下三項層層遞進的驗證手段：
 
-### Cell 1：配置中心、模型載入與非侵入式 Hook 引擎
-- 讀取 `MODEL_PATH` 並以 `torch.bfloat16` 載入模型與 Tokenizer（自動適配 Qwen / Mistral / Gemma-3 層級結構）。
-- **Token 對齊策略（Anchor Alignment）**：
-  - 在每段程式碼末尾附加統一的結構化收斂標記（例如 `\n// [END_LOGIC_BLOCK]`），精準抽取該 Anchor Token 在每一層 Transformer Block 輸出後（Post-MLP Residual Stream）的隱藏向量 $h_l \in \mathbb{R}^{d_{model}}$。
-- **記憶體衛生（Memory Hygiene）**：所有抽取皆包覆於 `with torch.no_grad():`，Hook 內部立即執行 `.detach().cpu()`，回傳 shape 為 `[num_samples, num_layers, d_model]` 的張量。
+### 實驗一：跨語言幾何對齊與相變層定位（驗證 H1 之必要條件）
+- **觀測目標**：量化 Python 與 Java 表徵在網路深度 $l \in [0, L-1]$ 中的對齊演化，並自動定位下游實驗所需的關鍵錨點層。
+- **核心方法**：
+  1. **逐層均值中心化（Layer-wise Mean-Centering）**：每層先將該層跨語言樣本向量扣除共同均值並執行 L2 正規化，消除末尾相同 Anchor Token 造成的各向異性（Anisotropy）擠壓。
+  2. **雙向跨語言檢索準確率（Top-1 / Top-3）**：於中心化相似度矩陣上同時評估 Python→Java 與 Java→Python 的最近鄰命中率（對照隨機基準 8.3% / 25.0%），輔以固定種子的子集無放回抽樣誤差帶與逐題×逐層命中熱力圖，檢驗收斂穩定度。
+  3. **2×2 四象限中心化餘弦對比**：同步追蹤「同語同邏輯（Q1 天花板）」、「跨語同邏輯（Q2 核心驗證）」、「同語不同邏輯（Q3 語法偏誤）」與「跨語不同邏輯（Q4 地板）」，以結構優勢差 $\Delta_{\text{struct}}(l) = Q_2(l) - Q_3(l)$ 評估語言偏移與邏輯結構的消長。
+  4. **輔助全局幾何指標**：同步計算逐層 Linear CKA 與 Orthogonal Procrustes Disparity（針對高維小樣本 $d \gg N$ 採用 Thin-QR 共同子空間等價投影，將每層 $O(d^3)$ 複雜度降至 $O(dN^2 + N^3)$，在維持數學完全等價的前提下消除 CPU SVD 瓶頸）。
+- **錨點輸出**：依去識別化組表現自動決定三個下游靶點層——**相變／中層視窗層（Crossover Layer）**、**對齊峰值層（Peak Alignment Layer）** 與 **深層對照組（Late Control Layer，約 90% 深度）**。
 
-### Cell 2：實驗一 — 跨語言表徵幾何對齊（Linear CKA & Orthogonal Procrustes）
-- 動態掃描 `corpus/parallel/` 與 `corpus/debiased/` 中所有成對題目。
-- 針對每一層 $l \in [0, L-1]$：
-  1. 計算 $X_{\text{Py}}^{(l)}$ 與 $X_{\text{Java}}^{(l)}$ 的 **Linear CKA** 相似度。
-  2. 對兩組點雲進行中心化與 Frobenius 範數歸一化後，透過 SVD 求解最佳正交旋轉矩陣 $R^* = \arg\min_{R^T R = I} \Vert{} X_{\text{Py}}^{(l)} R - X_{\text{Java}}^{(l)} \Vert{}_F$，計算 **Procrustes Disparity（普氏幾何偏差度）**。
-- **高維 Orthogonal Procrustes 計算優化（Thin-QR 共同子空間等價投影）**：
-  - **效能瓶頸**：在 LLM 表徵分析中，隱藏維度遠大於樣本數（$d \gg N$，例如 12B 模型 $d = 3840$、24B 模型 $d = 5120$，而樣本數 $N = 12$）。若直接對 $[N, d]$ 矩陣呼叫 `scipy.linalg.orthogonal_procrustes(X_n, Y_n)`，其內部會對 $d \times d$ 矩陣執行完整 CPU SVD，單層複雜度高達 $O(d^3)$（12B 模型 48 層 × 2 組語料共 96 次 SVD 需耗時約 9 分鐘）。
-  - **等價降維推導**：在 `src/geometry_metrics.py` 的 `procrustes_disparity()` 中，當 $d > 2N$ 時，先將歸一化後的點雲轉置水平拼接為 $W = [X_n^\top, Y_n^\top] \in \mathbb{R}^{d \times 2N}$，並執行 Thin-QR 分解 $W = Q U$ 取得 $2N$ 維共同正交基底 $Q \in \mathbb{R}^{d \times 2N}$（滿足 $Q^\top Q = I_{2N}$），再投影為低維座標 $\tilde{X} = X_n Q \in \mathbb{R}^{N \times 2N}$ 與 $\tilde{Y} = Y_n Q \in \mathbb{R}^{N \times 2N}$。
-  - **數學等價性**：由於 $X_n$ 與 $Y_n$ 的所有列向量皆完全落於 $\text{col}(Q)$ 內，有 $X_n = \tilde{X} Q^\top$ 與 $Y_n = \tilde{Y} Q^\top$；正交基底轉換保持 Frobenius 範數及互協方差矩陣 $Y_n^\top X_n = Q(\tilde{Y}^\top \tilde{X})Q^\top$ 的全部非零奇異值完全不變，因此：
-    $$\min_{R \in O(d)} \Vert X_n R - Y_n \Vert_F = \min_{\tilde{R} \in O(2N)} \Vert \tilde{X}\tilde{R} - \tilde{Y} \Vert_F$$
-  - **效益與精度**：每層複雜度由 $O(d^3)$ 降至 $O(dN^2 + N^3)$（12B 模型 Cell 2 由 ~9 分鐘縮短至 <1 秒），且透過殘差範數 $\Vert \tilde{X}\tilde{R}^* - \tilde{Y} \Vert_F$ 直接求值可避免數值相消，與全維度 SVD 誤差小於 $10^{-12}$（當 $d \le 2N$ 時則自動退回直接計算）。
-- 繪製 `Layer 0 -> Layer L` 的雙指標演化曲線（並排比較「原始命名組」與「去識別化命名組」）。
+### 實驗二：低維流形投影與同層結構視覺化（驗證 H1 之空間拓撲）
+- **觀測目標**：在統一的對齊峰值層上，直觀檢視原始命名與去識別化兩組語料的跨語言點雲拓撲，確認「高檢索率」確實源自成對題目在空間中的一致幾何排列。
+- **核心方法**：
+  - 與實驗一維持完全一致的逐層中心化與單位化前處理口徑，計算成對高維餘弦相似度、歸一化歐氏距離與跨語言 Top-1 命中狀態。
+  - 聯合投影 Python 與 Java 表徵至共同 3D 座標系，同時產出線性投影（**PCA 3D**，固定隨機種子）與非線性拓撲投影（**UMAP 3D**，採 cosine 度量），並以連線標示同題跨語言配對，在**同一層**嚴格對照去識別化前後的流形穩定度。
 
-### Cell 3：實驗三 — 低維流形視覺化與特徵軌道追蹤（PCA / UMAP 3D）
-- 自動選取 Cell 2 中 CKA 相似度最高的關鍵中間層（或允許手動指定層數）。
-- 針對跨語言平行樣本與多步驟演算法狀態切片，執行 `PCA(n_components=3)` 與 `UMAP(n_components=3, metric='cosine')`。
-- 使用 `plotly.express.scatter_3d` 繪製可互動旋轉的 3D 流形圖：以**顏色區分演算法題目／執行狀態**，以**形狀區分程式語言（圓點=Python 3.13，菱形=Java 8）**，並為成對樣本繪製虛線連接線以直觀呈現高維空間中的幾何距離。
-
-### Cell 4：實驗二 — 語法－語意解耦之跨語言向量算術（Cross-Lingual Activation Steering）
-- 動態掃描 `corpus/steering/<axis_name>/`（預設執行 `imperative_vs_functional`）。
-- **提取 Steering Vector**：僅使用 Python 3.13 的正負風格樣本對，在目標中間層計算歸一化平均差值向量 $\Delta v = \text{normalize}(\mu_{\text{pos}} - \mu_{\text{neg}})$。
-- **跨語言因果注入（Causal Injection）**：輸入 `target_prompts_java8/` 中的 Java 8 命令式程式碼，在推論生成階段於指定層掛載 Hook：`h_l' = h_l + alpha * delta_v`（掃描係數 $\alpha \in [0.0, 0.5, 1.0, 1.5, 2.0]$）。
-- **自動化評估**：統計生成結果中目標特徵關鍵字（如 `.stream()`, `.filter()`, `.map()`, `.collect()`）的出現頻率變化，計算相對於基準輸出的 **KL 散度（KL Divergence）**，並將生成的 Java 8 片段送入 `javac` 驗證語法可編譯性。
+### 實驗三：跨語言雙向 Activation Steering（驗證 H2 之因果充分性）
+- **觀測目標**：檢驗幾何上觀察到的跨語言共享結構是否具備真實的**因果可操控性（Causal Controllability）**，並釐清模型在不同深度上的決策可塑性。
+- **核心方法**：
+  1. **方向提取與相對尺度注入**：由來源語言（Python）正負風格樣本計算單位化差值向量 $\Delta v = \text{normalize}(\mu_{\text{pos}} - \mu_{\text{neg}})$；推論生成時在目標層依該層殘差流即時平均 L2 範數執行相對比例縮放注入：
+     $$h_l' = h_l + (\alpha \cdot \bar{\Vert h_l \Vert}_2) \, \Delta v$$
+     並以貪婪解碼（無隨機採樣）排除雜訊，使不同 $\alpha$ 間的變化完全歸因於幾何向量干預。
+  2. **三層靶點 × 雙向強度掃描**：於實驗一產出的三個錨點層分別掃描正負雙向係數（$\alpha \in [-0.40, +0.40]$），對比中層黃金干預視窗與深層決策承諾點後的敏感度差異（若角色對應層號重疊則於推論層去重，輸出保留各自角色標記）。
+  3. **去雜訊自動化評測與編譯包裝分離**：
+     - 透過大括號深度追蹤截取完整類別本體，並剝除單／多行註解後，同步量化**函數式 API 分數**（正向目標）與**命令式迴圈數**（負向目標），杜絕純註解假陽性。
+     - 送入 Java 編譯器驗證前，由評測包裝層自動補上標準集合與串流匯入，且**僅要求 Java 8 以上合法可編譯並實際產出位元組碼產物（`.class`）**（與平行語料嚴格鎖定 Java 8 語法的設計明確區隔），藉此準確衡量跨語言風格遷移是否在維持程式正確性的前提下成立。
 
 ---
 
-## 5. 建議專案目錄結構與 Antigravity CLI 執行步驟
+## 4. 三項實驗與核心假說之閉環關係
 
-```text
-mech-interp-manifold/
-├── MANIFOLD_EXPERIMENT_SPEC.md       # 本實驗設計規格書
-├── corpus/
-│   ├── parallel/
-│   │   ├── python_313/               # 動態掃描之 Python 3.13 平行實作 (<topic>.py)
-│   │   └── java_8/                   # 動態掃描之 Java 8 平行實作 (<topic>.java)
-│   ├── debiased/                     # 由腳本自動生成之去識別化命名版本
-│   └── steering/
-│       └── imperative_vs_functional/ # 可擴充之跨語言遷移軸向目錄
-│           ├── source_neg_py313/
-│           ├── source_pos_py313/
-│           └── target_prompts_java8/
-├── scripts/
-│   ├── build_debiased_corpus.py      # AST 自動化去識別化命名腳本
-│   └── verify_corpus.py              # 驗證行數(100-300行)、禁用語法、Py3.13 執行與 javac 8 編譯
-├── src/
-│   ├── hooks.py                      # 多架構層級解析、Forward Hook 與 Anchor Token 抽取模組
-│   └── geometry_metrics.py           # Linear CKA、Orthogonal Procrustes 與 Steering 評估函式
-└── notebooks/
-    └── manifold_isomorphism_lab.ipynb # 整合實驗一、二、三之主實驗 Notebook
-```
+| 實驗階段 | 對應假說 | 驗證性質 | 若成立所代表的機制意義 |
+| :--- | :---: | :--- | :--- |
+| **實驗一：中心化跨語言檢索與 Q1–Q4** | H1（幾何同構） | 量化觀測（逐層） | 確認模型在拔除命名線索後，仍於特定深度建立高於隨機基線數倍的跨語言對應，並區分語言偏移與邏輯對齊的演化。 |
+| **實驗二：同層 PCA / UMAP 3D 流形** | H1（拓撲穩定） | 幾何結構（同層） | 確認高檢索準確率對應於清晰、成對對齊的平行流形結構，而非局部異常點或淺層統計假象。 |
+| **實驗三：三層雙向 Activation Steering** | H2（因果遷移） | 因果干預（生成） | 證明跨語言共享子空間不僅是「被動相關」，而是可於中層黃金視窗內精準、雙向、無損操控目標語言程式碼風格的真實因果表徵。 |
 
-scripts/build_debiased_corpus.py 需同時支援 CLI 執行與模組匯入（提供冪等函式 sync_debiased_corpus()，依檔案 Hash 或 mtime 僅針對新增／異動檔案執行增量 AST 轉換），並於 manifold_isomorphism_lab.ipynb 的 Cell 2 開頭自動呼叫該函式以確保語料庫即時同步。
+---
 
-### 建議交給 Antigravity CLI (`Flash 3.8 - High`) 的分階段指令順序
-1. **Phase 1（基礎設施與驗證器）**：請 CLI 依據本規格書建立目錄結構，並先實作 `scripts/verify_corpus.py` 與 `scripts/build_debiased_corpus.py`。
-2. **Phase 2（語料生成與自檢閉環）**：分批生成 `corpus/parallel/`（12 組）與 `corpus/steering/imperative_vs_functional/`（8 對 + 4 測試題），每次生成後立刻執行 `python3.13 scripts/verify_corpus.py`，確保全部通過行數限制、Java 8 編譯與冪等性測試後，再執行 `build_debiased_corpus.py`。
-3. **Phase 3（核心引擎與 Notebook）**：實作 `src/hooks.py`、`src/geometry_metrics.py` 與 `notebooks/manifold_isomorphism_lab.ipynb`，並使用本地 `Qwen3-1.7B` 跑通完整 Notebook 的冒煙測試（Smoke Test）。
+> 有關各實驗指標之選擇權衡、第一輪至第二輪方法修訂理由，以及跨架構模型（Qwen / Llama / Mistral / Gemma / TAIDE）之實證分析討論，請參見 [METHODOLOGY_AND_FINDINGS.md](METHODOLOGY_AND_FINDINGS.md)。

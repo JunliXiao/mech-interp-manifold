@@ -2,10 +2,10 @@
 
 本專案為 **Mechanistic Interpretability（機制可解釋性）假說驗證實驗**，探討大型語言模型（LLM）內部是否對「語意等價但語法相異的程式語言（Python 3.13 vs. Java 8）」建構出跨語言同構（Isomorphic）的高維幾何流形，並驗證是否能透過非侵入式 Activation Steering 進行跨語言風格遷移。
 
-核心實驗包含三個模組（詳細理論與規格參見 [docs/MANIFOLD_EXPERIMENT_SPEC.md](docs/MANIFOLD_EXPERIMENT_SPEC.md)）：
-1. **幾何對齊（Cell 2）**：計算原始命名（`parallel`）與 AST 去識別化（`debiased`）語料的逐層 Linear CKA 與 Orthogonal Procrustes Disparity。
-2. **流形同構與檢索（Cell 3）**：計算高維成對餘弦相似度、歐氏距離、跨語言 Top-1 最近鄰命中率，並輸出 PCA 3D 與 UMAP 3D 投影圖。
-3. **跨語言 Activation Steering（Cell 4）**：由 Python 正負風格樣本提取方向向量，於 Java 8 開放式方法前綴生成時進行多 $\alpha$ 掃描，並以去註解關鍵字計分與 `javac -source 8 -target 8`（含 `.class` 產物確認）驗證可編譯性。
+核心實驗包含三個模組（理論假說與實驗規格見 [docs/MANIFOLD_EXPERIMENT_SPEC.md](docs/MANIFOLD_EXPERIMENT_SPEC.md)；方法演進、指標權衡與跨模型實證討論見 [docs/METHODOLOGY_AND_FINDINGS.md](docs/METHODOLOGY_AND_FINDINGS.md)）：
+1. **中心化檢索與幾何對齊（Cell 2）**：對原始命名（`parallel`）與 AST 去識別化（`debiased`）語料執行逐層 Mean-Centering，計算雙向 Top-1 / Top-3 檢索、Q1–Q4 四象限餘弦相似度、子集誤差帶、逐題命中熱力圖與 Thin-QR Procrustes / CKA，並自動輸出下游三錨點層。
+2. **同層低維流形視覺化（Cell 3）**：統一鎖定 `peak_alignment_layer`，以中心化高維向量計算成對距離與同層 PCA 3D / UMAP 3D 投影圖。
+3. **三層雙向 Activation Steering（Cell 4）**：由 Python 正負風格樣本提取方向向量，於中性 Java 開放式方法前綴上對三層靶點（`crossover` / `peak_alignment` / `late_control`）進行雙向 $\alpha \in [-0.4, +0.4]$ 掃描，同步量化去註解函數式分數、命令式迴圈數與可編譯性（`.class` 產物驗證）。
 
 ---
 
@@ -16,7 +16,7 @@
   - Python 3.12、`torch`、`transformers`
   - 數值與降維：`numpy`、`scipy`、`scikit-learn`、`umap-learn`、`pandas`
   - 視覺化：`plotly`、`matplotlib`（在無頭 ARM64 環境下自動作為靜態 `.png` 匯出後備）
-- **Java 編譯器**：JDK（`javac`，以 `-source 8 -target 8` 驗證生成程式碼是否可實際編譯產出 `.class`）。
+- **Java 編譯器**：JDK（`javac`）；`parallel` / `debiased` 語料庫嚴格以 `-source 8 -target 8` 驗證，Cell 4 Steering 生成碼則放寬為 Java 8 以上皆可編譯並確認實際產出 `.class`。
 - **本地模型**：從本地目錄載入預先下載好的模型（例如 `/data/llm-models/hf/` 下的 `Qwen3-1.7B`、`Mistral-Small-24B-Instruct-2501` 等；CLI 與 Notebook 各自獨立設定路徑）。
 
 ---
@@ -48,7 +48,8 @@ conda run -n llm-tools python scripts/run_batch_experiments.py \
 ```text
 ├── README.md                          # 專案總覽與使用說明
 ├── docs/
-│   └── MANIFOLD_EXPERIMENT_SPEC.md    # 實驗設計與規格文件
+│   ├── MANIFOLD_EXPERIMENT_SPEC.md    # 機制同構性理論與實驗規格書
+│   └── METHODOLOGY_AND_FINDINGS.md    # 實驗方法演進、指標權衡與跨模型實證討論
 ├── corpus/                            # parallel / debiased / steering 測試語料
 ├── src/                               # hooks, geometry_metrics, pipeline 核心模組
 ├── scripts/                           # build_debiased_corpus, verify_corpus, run_batch_experiments
