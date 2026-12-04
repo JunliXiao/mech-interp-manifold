@@ -1,5 +1,4 @@
 import java.util.List;
-import java.util.stream.Collectors;
 
 class transform_string_uppercase {
     /**

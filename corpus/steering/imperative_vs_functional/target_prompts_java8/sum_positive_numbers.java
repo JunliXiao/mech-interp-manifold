@@ -1,5 +1,4 @@
 import java.util.List;
-import java.util.stream.Collectors;
 
 class sum_positive_numbers {
     /**

@@ -11,9 +11,12 @@ src/pipeline.py — 多模型批次執行與結構化實驗輸出引擎
         ├── cross_model_summary.csv
         ├── cross_model_summary.md
         └── <model_name>/
+            ├── alignment_anchors.json
             ├── alignment_layerwise.csv / .json
+            ├── alignment_topic_hits.csv
             ├── alignment_report.md
             ├── alignment_curves.png / .html
+            ├── alignment_heatmap.png / .html
             ├── manifold_pairs.csv / .json
             ├── manifold_umap3d_L<layer>.png / .html
             ├── manifold_pca3d_L<layer>.png / .html
@@ -44,13 +47,19 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 try:
     from src.geometry_metrics import (
+        AlignmentAnchors,
         AlignmentResult,
+        CenteredRetrievalResult,
         FUNCTIONAL_JAVA_KEYWORDS,
         compute_alignment,
+        compute_centered_retrieval_layerwise,
         compute_paired_highd_metrics,
+        compute_q1_same_lang_same_logic_layerwise,
         compute_steering_vector,
         evaluate_steering_sweep,
+        mean_center_and_normalize_pair,
         pca_3d,
+        select_alignment_anchors,
         select_key_layer,
         umap_3d,
     )
@@ -62,13 +71,19 @@ try:
     )
 except ImportError:
     from geometry_metrics import (
+        AlignmentAnchors,
         AlignmentResult,
+        CenteredRetrievalResult,
         FUNCTIONAL_JAVA_KEYWORDS,
         compute_alignment,
+        compute_centered_retrieval_layerwise,
         compute_paired_highd_metrics,
+        compute_q1_same_lang_same_logic_layerwise,
         compute_steering_vector,
         evaluate_steering_sweep,
+        mean_center_and_normalize_pair,
         pca_3d,
+        select_alignment_anchors,
         select_key_layer,
         umap_3d,
     )
@@ -95,7 +110,7 @@ class ExperimentConfig:
     corpus_root: Path = field(default_factory=lambda: PROJECT_ROOT / "corpus")
     outputs_root: Path = field(default_factory=lambda: PROJECT_ROOT / "outputs")
     steering_axis: str = "imperative_vs_functional"
-    alphas: tuple[float, ...] = (0.0, 0.05, 0.10, 0.15, 0.25, 0.40)
+    alphas: tuple[float, ...] = (-0.40, -0.20, 0.0, 0.20, 0.40)
     max_new_tokens: int = 160
     batch_size: int = 8
     dtype_name: str = "bfloat16"
@@ -317,39 +332,92 @@ def _save_plotly_figure(
 
 def _render_alignment_png_matplotlib(
     png_path: Path,
-    align_raw: AlignmentResult,
-    align_deb: AlignmentResult,
+    ret_raw: CenteredRetrievalResult,
+    ret_deb: CenteredRetrievalResult,
+    q1_curve: np.ndarray,
+    anchors: AlignmentAnchors,
     model_name: str,
 ) -> None:
-    """matplotlib Agg 後備繪製 Cell 2 雙指標逐層對齊圖。"""
+    """matplotlib Agg 後備繪製 Cell 2：左圖 Top-1/Top-3 含抽樣誤差帶，右圖 debiased Q1–Q4 交叉線。"""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    layers = list(range(align_raw.num_layers))
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.8), dpi=200)
+    layers = np.arange(ret_raw.num_layers)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.2), dpi=200)
 
-    ax1.plot(layers, align_raw.cka_scores, "-o", color="#1f77b4", markersize=3.5, label="CKA — parallel")
-    ax1.plot(layers, align_deb.cka_scores, "--o", color="#1f77b4", markersize=3.5, alpha=0.8, label="CKA — debiased")
-    ax1.axvline(align_raw.best_cka_layer, color="orange", linestyle=":", linewidth=1.5,
-                label=f"raw best @ L{align_raw.best_cka_layer}")
-    ax1.set_title("Linear CKA (Higher = More Aligned)")
+    # 左圖：雙向 Top-1 / Top-3 檢索準確率 + debiased 8/12 子集誤差帶
+    ax1.plot(layers, ret_raw.top1_acc, "-o", color="#1f77b4", markersize=3.2, label="Top-1 (parallel)")
+    ax1.plot(layers, ret_deb.top1_acc, "-s", color="#d62728", markersize=3.2, label="Top-1 (debiased)")
+    ax1.plot(layers, ret_deb.top3_acc, "--^", color="#ff7f0e", markersize=2.8, alpha=0.85, label="Top-3 (debiased)")
+    lo = np.clip(ret_deb.top1_sub8_mean - ret_deb.top1_sub8_std, 0.0, 1.0)
+    hi = np.clip(ret_deb.top1_sub8_mean + ret_deb.top1_sub8_std, 0.0, 1.0)
+    ax1.fill_between(layers, lo, hi, color="#d62728", alpha=0.15, label="Top-1 sub8 ±1σ (deb)")
+    ax1.axhline(1.0 / max(ret_deb.num_samples, 1), color="gray", linestyle=":", linewidth=1.0, label="Chance Top-1 (8.3%)")
+    ax1.axvline(anchors.crossover_layer, color="#2ca02c", linestyle="--", linewidth=1.2,
+                label=f"crossover @ L{anchors.crossover_layer}")
+    ax1.axvline(anchors.peak_alignment_layer, color="#9467bd", linestyle=":", linewidth=1.5,
+                label=f"peak @ L{anchors.peak_alignment_layer}")
+    ax1.set_title("Centered Cross-Lingual Retrieval (Bidirectional)")
     ax1.set_xlabel("Layer Index")
-    ax1.set_ylabel("Linear CKA")
-    ax1.set_ylim(0.0, 1.05)
+    ax1.set_ylabel("Accuracy")
+    ax1.set_ylim(-0.02, 1.06)
     ax1.grid(alpha=0.3)
-    ax1.legend(fontsize=8)
+    ax1.legend(fontsize=7.5, loc="lower right")
 
-    ax2.plot(layers, align_raw.disparities, "-o", color="#d62728", markersize=3.5, label="Disp — parallel")
-    ax2.plot(layers, align_deb.disparities, "--o", color="#d62728", markersize=3.5, alpha=0.8, label="Disp — debiased")
-    ax2.set_title("Procrustes Disparity (Lower = More Aligned)")
+    # 右圖：debiased Q1–Q4 四象限中心化餘弦相似度
+    ax2.plot(layers, q1_curve, "-o", color="#2ca02c", markersize=2.8, label="Q1: Same-Lang Same-Logic (Ceiling)")
+    ax2.plot(layers, ret_deb.q2_cross_lang_same_logic, "-s", color="#1f77b4", markersize=3.2, label="Q2: Cross-Lang Same-Logic (deb)")
+    ax2.plot(layers, ret_deb.q3_same_lang_diff_logic, "--d", color="#d62728", markersize=2.8, label="Q3: Same-Lang Diff-Logic (deb)")
+    ax2.plot(layers, ret_deb.q4_cross_lang_diff_logic, ":x", color="#7f7f7f", markersize=2.8, label="Q4: Cross-Lang Diff-Logic (Floor)")
+    ax2.axvline(anchors.crossover_layer, color="#2ca02c", linestyle="--", linewidth=1.2,
+                label=f"crossover @ L{anchors.crossover_layer} ({'ok' if anchors.has_crossover else 'fallback'})")
+    ax2.axvline(anchors.peak_alignment_layer, color="#9467bd", linestyle=":", linewidth=1.5,
+                label=f"peak @ L{anchors.peak_alignment_layer}")
+    ax2.set_title("2x2 Centered Cosine Quadrants (debiased)")
     ax2.set_xlabel("Layer Index")
-    ax2.set_ylabel("Procrustes Disparity")
+    ax2.set_ylabel("Mean Centered Cosine Similarity")
     ax2.grid(alpha=0.3)
-    ax2.legend(fontsize=8)
+    ax2.legend(fontsize=7.5, loc="best")
 
-    fig.suptitle(f"Cross-Lingual Geometric Alignment — {model_name}", fontsize=12)
+    fig.suptitle(f"Cross-Lingual Centered Alignment & Phase Transition — {model_name}", fontsize=12)
     fig.tight_layout()
+    fig.savefig(png_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _render_heatmap_png_matplotlib(
+    png_path: Path,
+    topics_raw: Sequence[str],
+    hits_raw: np.ndarray,
+    topics_deb: Sequence[str],
+    hits_deb: np.ndarray,
+    anchors: AlignmentAnchors,
+    model_name: str,
+) -> None:
+    """matplotlib Agg 後備繪製 Cell 2：12 題 × 層數逐題命中熱力圖（parallel vs debiased）。"""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 5.5), dpi=200)
+    im1 = ax1.imshow(hits_raw.astype(float), aspect="auto", cmap="YlGn", vmin=0, vmax=1, interpolation="nearest")
+    ax1.set_yticks(range(len(topics_raw)))
+    ax1.set_yticklabels(topics_raw, fontsize=7.5)
+    ax1.set_xlabel("Layer Index")
+    ax1.set_title("Topic Top-1 Hit Matrix — parallel (Py→Java)")
+    ax1.axvline(anchors.peak_alignment_layer, color="#9467bd", linestyle=":", linewidth=1.4)
+
+    ax2.imshow(hits_deb.astype(float), aspect="auto", cmap="YlGn", vmin=0, vmax=1, interpolation="nearest")
+    ax2.set_yticks(range(len(topics_deb)))
+    ax2.set_yticklabels(topics_deb, fontsize=7.5)
+    ax2.set_xlabel("Layer Index")
+    ax2.set_title("Topic Top-1 Hit Matrix — debiased (Py→Java)")
+    ax2.axvline(anchors.crossover_layer, color="#d62728", linestyle="--", linewidth=1.2)
+    ax2.axvline(anchors.peak_alignment_layer, color="#9467bd", linestyle=":", linewidth=1.4)
+
+    fig.colorbar(im1, ax=[ax1, ax2], shrink=0.75, label="Top-1 Hit (0=Miss, 1=Hit)")
+    fig.suptitle(f"Per-Topic Cross-Lingual Convergence Heatmap — {model_name}", fontsize=12)
     fig.savefig(png_path, dpi=200, bbox_inches="tight")
     plt.close(fig)
 
@@ -408,78 +476,185 @@ def _render_manifold_3d_png_matplotlib(
 # ===========================================================================
 
 def build_alignment_figure(
-    align_raw: AlignmentResult,
-    align_deb: AlignmentResult,
+    ret_raw: CenteredRetrievalResult,
+    ret_deb: CenteredRetrievalResult,
+    q1_curve: np.ndarray,
+    anchors: AlignmentAnchors,
     model_name: str,
 ) -> go.Figure:
-    """建立 Cell 2 雙指標逐層對齊圖（Linear CKA & Procrustes Disparity）。"""
-    layers = list(range(align_raw.num_layers))
+    """建立 Cell 2 互動圖：左圖 Top-1/Top-3（含 8/12 子集抽樣陰影帶），右圖 debiased Q1–Q4 交叉線。"""
+    layers = list(range(ret_raw.num_layers))
     fig = make_subplots(
         rows=1, cols=2,
         subplot_titles=(
-            "Linear CKA（越高越對齊）",
-            "Procrustes Disparity（越低越對齊）",
+            "中心化跨語言檢索準確率（雙向 Top-1 / Top-3）",
+            "2×2 四象限中心化餘弦相似度（debiased）",
         ),
     )
 
-    # 原始命名（實線）
+    # 左圖誤差陰影帶（debiased 8/12 子集抽樣 ±1 std）
+    hi = np.clip(ret_deb.top1_sub8_mean + ret_deb.top1_sub8_std, 0.0, 1.0).tolist()
+    lo = np.clip(ret_deb.top1_sub8_mean - ret_deb.top1_sub8_std, 0.0, 1.0).tolist()
     fig.add_trace(
         go.Scatter(
-            x=layers, y=align_raw.cka_scores.tolist(),
-            mode="lines+markers", name="CKA — parallel",
-            line=dict(color="#1f77b4", width=2, dash="solid"),
-            marker=dict(size=5),
+            x=layers + layers[::-1],
+            y=hi + lo[::-1],
+            fill="toself",
+            fillcolor="rgba(214, 39, 40, 0.14)",
+            line=dict(color="rgba(255,255,255,0)"),
+            hoverinfo="skip",
+            name="Top-1 sub8 ±1σ (deb)",
         ),
         row=1, col=1,
     )
     fig.add_trace(
         go.Scatter(
-            x=layers, y=align_raw.disparities.tolist(),
-            mode="lines+markers", name="Disp — parallel",
-            line=dict(color="#d62728", width=2, dash="solid"),
-            marker=dict(size=5),
+            x=layers, y=ret_raw.top1_acc.tolist(),
+            mode="lines+markers", name="Top-1 — parallel",
+            line=dict(color="#1f77b4", width=2), marker=dict(size=5),
+        ),
+        row=1, col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=layers, y=ret_deb.top1_acc.tolist(),
+            mode="lines+markers", name="Top-1 — debiased",
+            line=dict(color="#d62728", width=2), marker=dict(size=5),
+        ),
+        row=1, col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=layers, y=ret_deb.top3_acc.tolist(),
+            mode="lines+markers", name="Top-3 — debiased",
+            line=dict(color="#ff7f0e", width=1.8, dash="dash"), marker=dict(size=4),
+        ),
+        row=1, col=1,
+    )
+    fig.add_hline(
+        y=1.0 / max(ret_deb.num_samples, 1),
+        line_dash="dot", line_color="gray",
+        annotation_text="隨機基準 8.3%",
+        row=1, col=1,
+    )
+
+    # 右圖：Q1–Q4 四象限曲線
+    fig.add_trace(
+        go.Scatter(
+            x=layers, y=q1_curve.tolist(),
+            mode="lines+markers", name="Q1 同語同邏輯（天花板）",
+            line=dict(color="#2ca02c", width=2), marker=dict(size=4),
+        ),
+        row=1, col=2,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=layers, y=ret_deb.q2_cross_lang_same_logic.tolist(),
+            mode="lines+markers", name="Q2 跨語同邏輯（驗證線）",
+            line=dict(color="#1f77b4", width=2.2), marker=dict(size=5),
+        ),
+        row=1, col=2,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=layers, y=ret_deb.q3_same_lang_diff_logic.tolist(),
+            mode="lines+markers", name="Q3 同語不同邏輯（語法偏誤）",
+            line=dict(color="#d62728", width=2, dash="dash"), marker=dict(size=4),
+        ),
+        row=1, col=2,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=layers, y=ret_deb.q4_cross_lang_diff_logic.tolist(),
+            mode="lines+markers", name="Q4 跨語不同邏輯（地板）",
+            line=dict(color="#7f7f7f", width=1.6, dash="dot"), marker=dict(size=4),
         ),
         row=1, col=2,
     )
 
-    # 去識別化（虛線）
-    fig.add_trace(
-        go.Scatter(
-            x=layers, y=align_deb.cka_scores.tolist(),
-            mode="lines+markers", name="CKA — debiased",
-            line=dict(color="#1f77b4", width=2, dash="dash"),
-            marker=dict(size=5),
-        ),
-        row=1, col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=layers, y=align_deb.disparities.tolist(),
-            mode="lines+markers", name="Disp — debiased",
-            line=dict(color="#d62728", width=2, dash="dash"),
-            marker=dict(size=5),
-        ),
-        row=1, col=2,
-    )
-
-    # 標記 parallel best CKA 層
-    fig.add_vline(
-        x=align_raw.best_cka_layer,
-        line_dash="dot", line_color="orange",
-        annotation_text=f"raw best @ L{align_raw.best_cka_layer}",
-        annotation_position="top left",
-        row=1, col=1,
-    )
+    # 兩子圖同步標記關鍵錨點層
+    for col_idx in (1, 2):
+        fig.add_vline(
+            x=anchors.crossover_layer,
+            line_dash="dash", line_color="#2ca02c",
+            annotation_text=f"crossover L{anchors.crossover_layer}",
+            annotation_position="top left",
+            row=1, col=col_idx,
+        )
+        fig.add_vline(
+            x=anchors.peak_alignment_layer,
+            line_dash="dot", line_color="#9467bd",
+            annotation_text=f"peak L{anchors.peak_alignment_layer}",
+            annotation_position="top right",
+            row=1, col=col_idx,
+        )
 
     fig.update_xaxes(title_text="Layer Index", row=1, col=1)
     fig.update_xaxes(title_text="Layer Index", row=1, col=2)
-    fig.update_yaxes(title_text="Linear CKA", range=[0, 1.05], row=1, col=1)
-    fig.update_yaxes(title_text="Procrustes Disparity", row=1, col=2)
+    fig.update_yaxes(title_text="Retrieval Accuracy", range=[-0.02, 1.06], row=1, col=1)
+    fig.update_yaxes(title_text="Centered Cosine Similarity", row=1, col=2)
     fig.update_layout(
-        title=f"跨語言表徵幾何對齊演化曲線 — {model_name}",
-        height=480,
-        width=1100,
-        legend=dict(orientation="h", y=-0.22, yanchor="bottom"),
+        title=f"跨語言中心化檢索與四象限相變演化 — {model_name}",
+        height=520,
+        width=1200,
+        legend=dict(orientation="h", y=-0.26, yanchor="bottom"),
+    )
+    return fig
+
+
+def build_alignment_heatmap_figure(
+    topics_raw: Sequence[str],
+    hits_raw: np.ndarray,
+    topics_deb: Sequence[str],
+    hits_deb: np.ndarray,
+    anchors: AlignmentAnchors,
+    model_name: str,
+) -> go.Figure:
+    """建立 Cell 2 12 題 × 層數逐題命中熱力圖（parallel 與 debiased 並列）。"""
+    layers = list(range(hits_raw.shape[1]))
+    fig = make_subplots(
+        rows=1, cols=2,
+        subplot_titles=(
+            "逐題 Top-1 命中熱力圖 — parallel (Py→Java)",
+            "逐題 Top-1 命中熱力圖 — debiased (Py→Java)",
+        ),
+        horizontal_spacing=0.18,
+    )
+    fig.add_trace(
+        go.Heatmap(
+            z=hits_raw.astype(int).tolist(),
+            x=layers,
+            y=list(topics_raw),
+            colorscale=[[0.0, "#f7f7f7"], [1.0, "#2ca02c"]],
+            zmin=0, zmax=1,
+            showscale=False,
+            hovertemplate="Topic: %{y}<br>Layer: %{x}<br>Hit: %{z}<extra></extra>",
+        ),
+        row=1, col=1,
+    )
+    fig.add_trace(
+        go.Heatmap(
+            z=hits_deb.astype(int).tolist(),
+            x=layers,
+            y=list(topics_deb),
+            colorscale=[[0.0, "#f7f7f7"], [1.0, "#2ca02c"]],
+            zmin=0, zmax=1,
+            showscale=True,
+            colorbar=dict(title="Hit", tickvals=[0, 1]),
+            hovertemplate="Topic: %{y}<br>Layer: %{x}<br>Hit: %{z}<extra></extra>",
+        ),
+        row=1, col=2,
+    )
+    fig.add_vline(x=anchors.peak_alignment_layer, line_dash="dot", line_color="#9467bd", row=1, col=1)
+    fig.add_vline(x=anchors.crossover_layer, line_dash="dash", line_color="#d62728", row=1, col=2)
+    fig.add_vline(x=anchors.peak_alignment_layer, line_dash="dot", line_color="#9467bd", row=1, col=2)
+
+    fig.update_xaxes(title_text="Layer Index", row=1, col=1)
+    fig.update_xaxes(title_text="Layer Index", row=1, col=2)
+    fig.update_layout(
+        title=f"跨語言逐題收斂熱力圖（12 題 × 層數）— {model_name}",
+        height=540,
+        width=1280,
     )
     return fig
 
@@ -495,52 +670,69 @@ def run_cell2_alignment(
     num_layers: int,
     d_model: int,
     model_out_dir: Path,
+    topics_raw: Sequence[str] | None = None,
+    topics_deb: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """
-    執行 Cell 2：計算 parallel & debiased 逐層對齊指標，輸出 CSV / JSON / MD / PNG / HTML。
+    執行 Cell 2：
+      1. 逐層 Mean-Centering 計算雙向 Top-1/Top-3、Q1–Q4、Δ_struct、8/12 子集抽樣誤差帶與逐題命中矩陣
+      2. 判定三關鍵錨點層並輸出 alignment_anchors.json（供 Cell 3 & Cell 4 讀取）
+      3. 同步保留 Thin-QR Linear CKA & Procrustes Disparity 於 alignment_layerwise.{csv,json}
+      4. 輸出 alignment_topic_hits.csv、alignment_report.md、alignment_curves.{png,html}、alignment_heatmap.{png,html}
     """
     align_raw = compute_alignment(X_raw_py, X_raw_java)
     align_deb = compute_alignment(X_deb_py, X_deb_java)
 
+    ret_raw = compute_centered_retrieval_layerwise(X_raw_py, X_raw_java, subset_size=8, n_subsamples=30, seed=42)
+    ret_deb = compute_centered_retrieval_layerwise(X_deb_py, X_deb_java, subset_size=8, n_subsamples=30, seed=42)
+    q1_curve = compute_q1_same_lang_same_logic_layerwise(X_raw_py, X_deb_py)
+    anchors = select_alignment_anchors(ret_deb, num_layers=num_layers)
+
+    t_raw = list(topics_raw) if topics_raw is not None else [f"topic_{i:02d}" for i in range(align_raw.num_samples)]
+    t_deb = list(topics_deb) if topics_deb is not None else [f"topic_{i:02d}" for i in range(align_deb.num_samples)]
+
     denom = max(num_layers - 1, 1)
     records: list[dict[str, Any]] = []
 
-    for l_idx in range(num_layers):
-        rel_depth = float(l_idx / denom)
-        records.append({
-            "run_id": run_id,
-            "model": model_name,
-            "num_layers": int(num_layers),
-            "d_model": int(d_model),
-            "corpus_variant": "parallel",
-            "layer_idx": int(l_idx),
-            "rel_depth": round(rel_depth, 6),
-            "linear_cka": float(align_raw.cka_scores[l_idx]),
-            "procrustes_disparity": float(align_raw.disparities[l_idx]),
-            "is_best_cka_layer": bool(l_idx == align_raw.best_cka_layer),
-            "cka_drop_vs_parallel": 0.0,
-        })
-
-    for l_idx in range(num_layers):
-        rel_depth = float(l_idx / denom)
-        drop = float(align_raw.cka_scores[l_idx] - align_deb.cka_scores[l_idx])
-        records.append({
-            "run_id": run_id,
-            "model": model_name,
-            "num_layers": int(num_layers),
-            "d_model": int(d_model),
-            "corpus_variant": "debiased",
-            "layer_idx": int(l_idx),
-            "rel_depth": round(rel_depth, 6),
-            "linear_cka": float(align_deb.cka_scores[l_idx]),
-            "procrustes_disparity": float(align_deb.disparities[l_idx]),
-            "is_best_cka_layer": bool(l_idx == align_deb.best_cka_layer),
-            "cka_drop_vs_parallel": drop,
-        })
+    for variant_name, align_obj, ret_obj in (
+        ("parallel", align_raw, ret_raw),
+        ("debiased", align_deb, ret_deb),
+    ):
+        for l_idx in range(num_layers):
+            rel_depth = float(l_idx / denom)
+            drop = (
+                0.0
+                if variant_name == "parallel"
+                else float(align_raw.cka_scores[l_idx] - align_deb.cka_scores[l_idx])
+            )
+            records.append({
+                "run_id": run_id,
+                "model": model_name,
+                "num_layers": int(num_layers),
+                "d_model": int(d_model),
+                "corpus_variant": variant_name,
+                "layer_idx": int(l_idx),
+                "rel_depth": round(rel_depth, 6),
+                "top1_acc": float(ret_obj.top1_acc[l_idx]),
+                "top3_acc": float(ret_obj.top3_acc[l_idx]),
+                "top1_sub8_mean": float(ret_obj.top1_sub8_mean[l_idx]),
+                "top1_sub8_std": float(ret_obj.top1_sub8_std[l_idx]),
+                "q1_same_lang_same_logic": float(q1_curve[l_idx]),
+                "q2_cross_lang_same_logic": float(ret_obj.q2_cross_lang_same_logic[l_idx]),
+                "q3_same_lang_diff_logic": float(ret_obj.q3_same_lang_diff_logic[l_idx]),
+                "q4_cross_lang_diff_logic": float(ret_obj.q4_cross_lang_diff_logic[l_idx]),
+                "delta_struct": float(ret_obj.delta_struct[l_idx]),
+                "linear_cka": float(align_obj.cka_scores[l_idx]),
+                "procrustes_disparity": float(align_obj.disparities[l_idx]),
+                "is_best_cka_layer": bool(l_idx == align_obj.best_cka_layer),
+                "cka_drop_vs_parallel": drop,
+            })
 
     df_align = pd.DataFrame(records)
     csv_path = model_out_dir / "alignment_layerwise.csv"
     json_path = model_out_dir / "alignment_layerwise.json"
+    anchors_path = model_out_dir / "alignment_anchors.json"
+    topic_hits_path = model_out_dir / "alignment_topic_hits.csv"
     md_path = model_out_dir / "alignment_report.md"
 
     df_align.to_csv(csv_path, index=False, encoding="utf-8")
@@ -549,56 +741,133 @@ def run_cell2_alignment(
         encoding="utf-8",
     )
 
+    anchors_payload = {
+        "run_id": run_id,
+        "model": model_name,
+        "num_layers": int(num_layers),
+        "d_model": int(d_model),
+        **asdict(anchors),
+    }
+    anchors_path.write_text(
+        json.dumps(anchors_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    # 12 題 × 層數逐題命中表（alignment_topic_hits.csv）
+    hit_rows: list[dict[str, Any]] = []
+    for variant_name, topics_list, ret_obj in (
+        ("parallel", t_raw, ret_raw),
+        ("debiased", t_deb, ret_deb),
+    ):
+        for t_idx, topic_id in enumerate(topics_list):
+            for l_idx in range(num_layers):
+                hit_rows.append({
+                    "run_id": run_id,
+                    "model": model_name,
+                    "num_layers": int(num_layers),
+                    "d_model": int(d_model),
+                    "corpus_variant": variant_name,
+                    "topic_id": topic_id,
+                    "layer_idx": int(l_idx),
+                    "rel_depth": round(float(l_idx / denom), 6),
+                    "hit_top1_p2j": bool(ret_obj.topic_top1_hits_p2j[t_idx, l_idx]),
+                    "hit_top1_j2p": bool(ret_obj.topic_top1_hits_j2p[t_idx, l_idx]),
+                })
+    pd.DataFrame(hit_rows).to_csv(topic_hits_path, index=False, encoding="utf-8")
+
     mean_drop = float(np.mean(align_raw.cka_scores - align_deb.cka_scores))
-    raw_best_rel = align_raw.best_cka_layer / denom
-    deb_best_rel = align_deb.best_cka_layer / denom
+    pk = anchors.peak_alignment_layer
+    cr = anchors.crossover_layer
+    lt = anchors.late_control_layer
 
     md_lines = [
-        f"# 跨語言表徵幾何對齊報告 — `{model_name}`",
+        f"# 跨語言中心化檢索與幾何對齊報告 — `{model_name}`",
         "",
         f"- **Run ID**: `{run_id}`",
         f"- **模型架構**: `num_layers={num_layers}`, `d_model={d_model}`",
         f"- **語料題目數**: `parallel={align_raw.num_samples}`, `debiased={align_deb.num_samples}`",
         "",
-        "## 核心摘要指標",
+        "## 下游關鍵錨點層（`alignment_anchors.json`）",
         "",
-        "| 語料變體 | Best CKA Layer | Relative Depth | Max Linear CKA | Min Procrustes Disparity |",
-        "| :--- | :---: | :---: | :---: | :---: |",
+        "| 錨點角色 | Layer | Relative Depth | 狀態 / 備註 |",
+        "| :--- | :---: | :---: | :--- |",
         (
-            f"| `parallel` | L{align_raw.best_cka_layer} | {raw_best_rel:.3f} | "
-            f"{align_raw.cka_scores.max():.4f} | {align_raw.disparities.min():.4f} |"
+            f"| `crossover_layer` | L{cr} | {anchors.crossover_rel_depth:.3f} | "
+            f"`has_crossover={anchors.has_crossover}` (`Δ_struct={ret_deb.delta_struct[cr]:+.4f}`) |"
         ),
         (
-            f"| `debiased` | L{align_deb.best_cka_layer} | {deb_best_rel:.3f} | "
-            f"{align_deb.cka_scores.max():.4f} | {align_deb.disparities.min():.4f} |"
+            f"| `peak_alignment_layer` | L{pk} | {anchors.peak_alignment_rel_depth:.3f} | "
+            f"`deb_top1={ret_deb.top1_acc[pk]:.4f}`, `deb_top3={ret_deb.top3_acc[pk]:.4f}`, `Δ_struct={ret_deb.delta_struct[pk]:+.4f}` |"
+        ),
+        (
+            f"| `late_control_layer` | L{lt} | {anchors.late_control_rel_depth:.3f} | "
+            f"深層對照組 (`int(L * 0.90)`) |"
         ),
         "",
-        f"- **平均命名依賴度 (`mean(raw_cka - deb_cka)`)**: `{mean_drop:+.4f}`",
+        "## 核心摘要指標（中心化檢索 + 傳統 CKA/Procrustes）",
+        "",
+        "| 語料變體 | Max Top-1 Acc | Max Top-3 Acc | Max Δ_struct (Q2-Q3) | Max Linear CKA | Min Disparity |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: |",
+        (
+            f"| `parallel` | {ret_raw.top1_acc.max():.4f} | {ret_raw.top3_acc.max():.4f} | "
+            f"{ret_raw.delta_struct.max():+.4f} | {align_raw.cka_scores.max():.4f} | {align_raw.disparities.min():.4f} |"
+        ),
+        (
+            f"| `debiased` | {ret_deb.top1_acc.max():.4f} | {ret_deb.top3_acc.max():.4f} | "
+            f"{ret_deb.delta_struct.max():+.4f} | {align_deb.cka_scores.max():.4f} | {align_deb.disparities.min():.4f} |"
+        ),
+        "",
+        f"- **平均 CKA 命名依賴度 (`mean(raw_cka - deb_cka)`)**: `{mean_drop:+.4f}`",
         "",
     ]
     md_path.write_text("\n".join(md_lines), encoding="utf-8")
 
-    fig = build_alignment_figure(align_raw, align_deb, model_name)
+    fig = build_alignment_figure(ret_raw, ret_deb, q1_curve, anchors, model_name)
     html_path, png_path = _save_plotly_figure(
         fig,
         model_out_dir / "alignment_curves",
         scale=2,
-        width=1100,
-        height=480,
-        fallback_png_fn=lambda p: _render_alignment_png_matplotlib(p, align_raw, align_deb, model_name),
+        width=1200,
+        height=520,
+        fallback_png_fn=lambda p: _render_alignment_png_matplotlib(p, ret_raw, ret_deb, q1_curve, anchors, model_name),
+    )
+
+    fig_hm = build_alignment_heatmap_figure(
+        t_raw, ret_raw.topic_top1_hits_p2j,
+        t_deb, ret_deb.topic_top1_hits_p2j,
+        anchors, model_name,
+    )
+    hm_html_path, hm_png_path = _save_plotly_figure(
+        fig_hm,
+        model_out_dir / "alignment_heatmap",
+        scale=2,
+        width=1280,
+        height=540,
+        fallback_png_fn=lambda p: _render_heatmap_png_matplotlib(
+            p, t_raw, ret_raw.topic_top1_hits_p2j, t_deb, ret_deb.topic_top1_hits_p2j, anchors, model_name
+        ),
     )
 
     return {
         "align_raw": align_raw,
         "align_deb": align_deb,
+        "ret_raw": ret_raw,
+        "ret_deb": ret_deb,
+        "q1_curve": q1_curve,
+        "anchors": anchors,
         "df": df_align,
         "fig": fig,
+        "fig_heatmap": fig_hm,
         "files": {
             "csv": csv_path,
             "json": json_path,
+            "anchors_json": anchors_path,
+            "topic_hits_csv": topic_hits_path,
             "md": md_path,
             "html": html_path,
             "png": png_path,
+            "heatmap_html": hm_html_path,
+            "heatmap_png": hm_png_path,
         },
     }
 
@@ -701,53 +970,69 @@ def run_cell3_manifold(
     num_layers: int,
     d_model: int,
     model_out_dir: Path,
+    anchors: AlignmentAnchors | None = None,
     umap_random_state: int = 42,
 ) -> dict[str, Any]:
     """
     執行 Cell 3：
-      1. 計算 parallel 與 debiased 在 best_cka 與 mid 層的高維成對幾何指標 + PCA 3D + UMAP 3D 座標，
-         輸出 manifold_pairs.csv / .json。
-      2. 輸出 parallel 與 debiased 兩個語料在各自 best_cka 層的 UMAP 3D 與 PCA 3D 圖表（.png + .html）。
+      1. 以逐層 Mean-Centered 並 L2 正規化後的向量計算高維成對指標與 PCA/UMAP 3D 座標，
+         確保與 Cell 2 檢索口徑完全一致。
+      2. 記錄 ("peak_alignment", "crossover") 兩錨點層（同層時自動去重計算，避免重複出圖）。
+      3. 3D 視覺化統一鎖定 peak_alignment_layer，對 parallel 與 debiased 兩組語料同層繪製 PCA 3D 與 UMAP 3D。
     """
     denom = max(num_layers - 1, 1)
     records: list[dict[str, Any]] = []
     figures: dict[str, go.Figure] = {}
     saved_files: dict[str, Path | None] = {}
 
+    if anchors is not None:
+        layer_specs: list[tuple[str, int]] = [
+            ("peak_alignment", anchors.peak_alignment_layer),
+            ("crossover", anchors.crossover_layer),
+        ]
+    else:
+        layer_specs = [
+            ("peak_alignment", select_key_layer(align_deb, "best_cka")),
+            ("crossover", select_key_layer(align_deb, "mid")),
+        ]
+
     variants = [
-        ("parallel", X_raw_py, X_raw_java, list(topics_raw), align_raw),
-        ("debiased", X_deb_py, X_deb_java, list(topics_deb), align_deb),
+        ("parallel", X_raw_py, X_raw_java, list(topics_raw)),
+        ("debiased", X_deb_py, X_deb_java, list(topics_deb)),
     ]
 
-    for variant_name, X_py, X_java, topics, align in variants:
+    for variant_name, X_py, X_java, topics in variants:
         n_topics = len(topics)
-        layer_specs = [
-            ("best_cka", select_key_layer(align, "best_cka")),
-            ("mid", select_key_layer(align, "mid")),
-        ]
+        # 若 peak_alignment_layer == crossover_layer，快取該層降維結果避免重複計算
+        computed_cache: dict[int, tuple[Any, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
         for layer_role, layer_idx in layer_specs:
             rel_depth = float(layer_idx / denom)
-            py_l = X_py[:, layer_idx, :].detach().cpu().numpy()
-            ja_l = X_java[:, layer_idx, :].detach().cpu().numpy()
+            if layer_idx in computed_cache:
+                hd, pca_py, pca_ja, umap_py, umap_ja = computed_cache[layer_idx]
+            else:
+                py_l = X_py[:, layer_idx, :].detach().cpu().numpy()
+                ja_l = X_java[:, layer_idx, :].detach().cpu().numpy()
 
-            # 高維成對幾何指標
-            hd = compute_paired_highd_metrics(py_l, ja_l)
+                # 逐層 Mean-Centering + L2 正規化（與 Cell 2 同口徑）
+                py_hat, ja_hat = mean_center_and_normalize_pair(py_l, ja_l)
+                hd = compute_paired_highd_metrics(py_l, ja_l, mean_center=True)
 
-            # 聯合降維（Python + Java 共同投影到同一 3D 座標系）
-            joint = np.vstack([py_l, ja_l])
-            pca_joint = pca_3d(joint)
-            pca_py, pca_ja = pca_joint[:n_topics], pca_joint[n_topics:]
+                # 聯合降維（吃中心化後單位向量，3D 分群更乾淨）
+                joint = np.vstack([py_hat, ja_hat])
+                pca_joint = pca_3d(joint)
+                pca_py, pca_ja = pca_joint[:n_topics], pca_joint[n_topics:]
 
-            n_neighbors = min(8, max(2, joint.shape[0] - 2))
-            umap_joint = umap_3d(
-                joint,
-                n_neighbors=n_neighbors,
-                min_dist=0.1,
-                metric="cosine",
-                random_state=umap_random_state,
-            )
-            umap_py, umap_ja = umap_joint[:n_topics], umap_joint[n_topics:]
+                n_neighbors = min(8, max(2, joint.shape[0] - 2))
+                umap_joint = umap_3d(
+                    joint,
+                    n_neighbors=n_neighbors,
+                    min_dist=0.1,
+                    metric="cosine",
+                    random_state=umap_random_state,
+                )
+                umap_py, umap_ja = umap_joint[:n_topics], umap_joint[n_topics:]
+                computed_cache[layer_idx] = (hd, pca_py, pca_ja, umap_py, umap_ja)
 
             for idx, topic_id in enumerate(topics):
                 records.append({
@@ -777,8 +1062,8 @@ def run_cell3_manifold(
                     "pca_java_z": float(pca_ja[idx, 2]),
                 })
 
-            # 為 parallel 與 debiased 的 best_cka 層皆輸出 PCA 3D 與 UMAP 3D 圖表
-            if layer_role == "best_cka":
+            # 3D 視覺化鎖定 peak_alignment_layer（parallel 與 debiased 同層對比）
+            if layer_role == "peak_alignment":
                 suffix = "" if variant_name == "parallel" else "_debiased"
 
                 fig_umap = build_manifold_3d_figure(
@@ -854,18 +1139,34 @@ def run_cell4_steering(
     tokenizer: Any,
     corpus: CorpusBundle,
     *,
-    steer_layer: int,
     run_id: str,
     model_name: str,
     num_layers: int,
     d_model: int,
     config: ExperimentConfig,
     model_out_dir: Path,
+    anchors: AlignmentAnchors | None = None,
+    steer_layer: int | None = None,
 ) -> dict[str, Any]:
     """
-    執行 Cell 4：提取 Steering Vector 並對所有目標 Java Prompt 進行 Batch alpha 掃描，
-    輸出 steering_<axis>.csv（不含程式碼換行文字）、.json（完整含生成文字）、.md（人工檢視報告）。
+    執行 Cell 4：
+      1. 抽取 Steering 正負樣本殘差流。
+      2. 依三層錨點靶點（crossover / peak_alignment / late_control；若有重複層號則去重推論）
+         對所有中性 Java Prompt 執行雙向 Batch α 掃描。
+      3. 輸出 steering_<axis>.csv（不含長文字）、.json（含 generated_text 與 raw_generated_text）、
+         .md（三層分節人工檢視報告）。
     """
+    if anchors is not None:
+        target_specs: list[tuple[str, int]] = [
+            ("crossover", anchors.crossover_layer),
+            ("peak_alignment", anchors.peak_alignment_layer),
+            ("late_control", anchors.late_control_layer),
+        ]
+    elif steer_layer is not None:
+        target_specs = [("custom", int(steer_layer))]
+    else:
+        target_specs = [("mid", num_layers // 2)]
+
     logger.info("[%s] Cell 4：抽取 Steering 正負樣本殘差流 (batch_size=%d)...", model_name, config.batch_size)
     X_neg = extract_residual_stream(
         model, tokenizer, corpus.steering_neg_texts,
@@ -875,55 +1176,78 @@ def run_cell4_steering(
         model, tokenizer, corpus.steering_pos_texts,
         ANCHOR_PYTHON, device=config.device, batch_size=config.batch_size,
     )
-    delta_v = compute_steering_vector(X_pos, X_neg, layer=steer_layer)
-    rel_depth = float(steer_layer / max(num_layers - 1, 1))
+
+    denom = max(num_layers - 1, 1)
+    delta_v_cache: dict[int, torch.Tensor] = {}
+    sweep_cache: dict[tuple[int, str], list[Any]] = {}
 
     full_records: list[dict[str, Any]] = []
     csv_records: list[dict[str, Any]] = []
 
-    for prompt_id, prompt_text in corpus.steering_target_prompts:
-        logger.info("[%s] Steering 掃描 prompt=%s (layer=%d)", model_name, prompt_id, steer_layer)
-        sweep = evaluate_steering_sweep(
-            model=model,
-            tokenizer=tokenizer,
-            prompt=prompt_text,
-            delta_v=delta_v,
-            layer_idx=steer_layer,
-            alphas=config.alphas,
-            max_new_tokens=config.max_new_tokens,
-            device=config.device,
-            keywords=FUNCTIONAL_JAVA_KEYWORDS,
-        )
+    for role_name, layer_idx in target_specs:
+        rel_depth = float(layer_idx / denom)
+        if layer_idx not in delta_v_cache:
+            delta_v_cache[layer_idx] = compute_steering_vector(X_pos, X_neg, layer=layer_idx)
+        delta_v = delta_v_cache[layer_idx]
 
-        for r in sweep:
-            base_row: dict[str, Any] = {
-                "run_id": run_id,
-                "model": model_name,
-                "num_layers": int(num_layers),
-                "d_model": int(d_model),
-                "axis_name": corpus.steering_axis,
-                "steer_layer": int(steer_layer),
-                "rel_depth": round(rel_depth, 6),
-                "prompt_id": prompt_id,
-                "alpha": float(r.alpha),
-                "functional_score_raw": int(r.functional_score_raw),
-                "functional_score_code_only": int(r.functional_score_code_only),
-                "unique_functional_apis": int(r.unique_functional_apis),
-                "compilable": bool(r.compilable),
-                "has_class_artifact": bool(r.has_class_artifact),
-                "generated_tokens": int(r.generated_tokens),
-                "is_truncated": bool(r.is_truncated),
-                **{f"kw:{k}": int(v) for k, v in r.functional_counts.items()},
-            }
-            csv_records.append(base_row)
-            full_records.append({
-                **base_row,
-                "compile_message": r.compile_message,
-                "generated_text": r.generated_text,
-            })
+        for prompt_id, prompt_text in corpus.steering_target_prompts:
+            cache_key = (layer_idx, prompt_id)
+            if cache_key in sweep_cache:
+                sweep = sweep_cache[cache_key]
+                logger.info(
+                    "[%s] Steering 重用快取結果：role=%s (layer=%d), prompt=%s",
+                    model_name, role_name, layer_idx, prompt_id,
+                )
+            else:
+                logger.info(
+                    "[%s] Steering 掃描：role=%s (layer=%d), prompt=%s",
+                    model_name, role_name, layer_idx, prompt_id,
+                )
+                sweep = evaluate_steering_sweep(
+                    model=model,
+                    tokenizer=tokenizer,
+                    prompt=prompt_text,
+                    delta_v=delta_v,
+                    layer_idx=layer_idx,
+                    alphas=config.alphas,
+                    max_new_tokens=config.max_new_tokens,
+                    device=config.device,
+                    keywords=FUNCTIONAL_JAVA_KEYWORDS,
+                )
+                sweep_cache[cache_key] = sweep
+
+            for r in sweep:
+                base_row: dict[str, Any] = {
+                    "run_id": run_id,
+                    "model": model_name,
+                    "num_layers": int(num_layers),
+                    "d_model": int(d_model),
+                    "axis_name": corpus.steering_axis,
+                    "target_layer_role": role_name,
+                    "steer_layer": int(layer_idx),
+                    "rel_depth": round(rel_depth, 6),
+                    "prompt_id": prompt_id,
+                    "alpha": float(r.alpha),
+                    "functional_score_raw": int(r.functional_score_raw),
+                    "functional_score_code_only": int(r.functional_score_code_only),
+                    "unique_functional_apis": int(r.unique_functional_apis),
+                    "imperative_loop_count": int(r.imperative_loop_count),
+                    "compilable": bool(r.compilable),
+                    "has_class_artifact": bool(r.has_class_artifact),
+                    "generated_tokens": int(r.generated_tokens),
+                    "is_truncated": bool(r.is_truncated),
+                    **{f"kw:{k}": int(v) for k, v in r.functional_counts.items()},
+                }
+                csv_records.append(base_row)
+                full_records.append({
+                    **base_row,
+                    "compile_message": r.compile_message,
+                    "generated_text": r.generated_text,
+                    "raw_generated_text": r.raw_generated_text,
+                })
 
     # 清理 Steering 暫存張量
-    del X_neg, X_pos, delta_v
+    del X_neg, X_pos, delta_v_cache, sweep_cache
 
     axis_name = corpus.steering_axis
     csv_path = model_out_dir / f"steering_{axis_name}.csv"
@@ -937,14 +1261,14 @@ def run_cell4_steering(
         encoding="utf-8",
     )
 
-    # 撰寫人工檢視 Markdown 報告
+    target_desc = ", ".join(f"{r}=L{l}" for r, l in target_specs)
     md_lines = [
-        "# Cross-Lingual Activation Steering 評估報告",
+        "# Cross-Lingual Activation Steering 評估報告（三層靶點 × 雙向掃描）",
         "",
         f"- **Run ID**: `{run_id}`",
         f"- **目標模型**: `{model_name}` (`num_layers={num_layers}`, `d_model={d_model}`)",
         f"- **Steering 軸向**: `{axis_name}`",
-        f"- **注入層級**: `Layer {steer_layer}` (`rel_depth={rel_depth:.3f}`)",
+        f"- **注入靶點**: `{target_desc}`",
         f"- **掃描係數**: `{list(config.alphas)}`",
         f"- **MAX_NEW_TOKENS**: `{config.max_new_tokens}`",
         "",
@@ -952,22 +1276,28 @@ def run_cell4_steering(
         "",
     ]
 
-    for prompt_id, _ in corpus.steering_target_prompts:
-        md_lines.append(f"## Prompt: `{prompt_id}`\n")
-        p_rows = [row for row in full_records if row["prompt_id"] == prompt_id]
-        for row in p_rows:
-            comp_str = "✅ 通過" if row["compilable"] else "❌ 失敗"
-            trunc_str = "⚠️ 截斷" if row["is_truncated"] else "正常結束"
-            md_lines.append(
-                f"### $\\alpha = {row['alpha']}$ "
-                f"(純程式分數: {row['functional_score_code_only']} | "
-                f"原始分數: {row['functional_score_raw']} | "
-                f"不重複 API: {row['unique_functional_apis']} | "
-                f"javac: {comp_str} | tokens: {row['generated_tokens']} / {trunc_str})\n"
-            )
-            if not row["compilable"] and row["compile_message"]:
-                md_lines.append(f"**編譯訊息:**\n```text\n{row['compile_message']}\n```\n")
-            md_lines.append(f"**生成程式碼:**\n```java\n{row['generated_text']}\n```\n")
+    for role_name, layer_idx in target_specs:
+        rel_depth = layer_idx / denom
+        md_lines.append(f"## Target Layer: `{role_name}` (`Layer {layer_idx}`, `rel_depth={rel_depth:.3f}`)\n")
+        for prompt_id, _ in corpus.steering_target_prompts:
+            md_lines.append(f"### Prompt: `{prompt_id}`\n")
+            p_rows = [
+                row for row in full_records
+                if row["target_layer_role"] == role_name and row["prompt_id"] == prompt_id
+            ]
+            for row in p_rows:
+                comp_str = "✅ 通過" if row["compilable"] else "❌ 失敗"
+                trunc_str = "⚠️ 截斷" if row["is_truncated"] else "正常結束"
+                md_lines.append(
+                    f"#### $\\alpha = {row['alpha']:+.2f}$ "
+                    f"(函數式分數: {row['functional_score_code_only']} | "
+                    f"命令式迴圈: {row['imperative_loop_count']} | "
+                    f"不重複 API: {row['unique_functional_apis']} | "
+                    f"javac: {comp_str} | tokens: {row['generated_tokens']} / {trunc_str})\n"
+                )
+                if not row["compilable"] and row["compile_message"]:
+                    md_lines.append(f"**編譯訊息:**\n```text\n{row['compile_message']}\n```\n")
+                md_lines.append(f"**生成程式碼:**\n```java\n{row['generated_text']}\n```\n")
 
     md_path.write_text("\n".join(md_lines), encoding="utf-8")
 
@@ -1042,8 +1372,8 @@ def run_single_model_pipeline(
         logger.info("[%s] 模型維度：num_layers=%d, d_model=%d", model_name, num_layers, d_model)
         log_gpu_memory(f"{model_name} after_cell1")
 
-        # Cell 2：跨語言幾何對齊
-        logger.info("[%s] Cell 2：計算 Linear CKA & Procrustes Disparity...", model_name)
+        # Cell 2：中心化檢索、Q1–Q4 相變層與幾何對齊
+        logger.info("[%s] Cell 2：計算中心化跨語言檢索、Q1–Q4 相變層與熱力圖...", model_name)
         cell2 = run_cell2_alignment(
             X_raw_py, X_raw_java, X_deb_py, X_deb_java,
             run_id=resolved_run_id,
@@ -1051,10 +1381,16 @@ def run_single_model_pipeline(
             num_layers=num_layers,
             d_model=d_model,
             model_out_dir=model_out_dir,
+            topics_raw=corpus.topics_raw,
+            topics_deb=corpus.topics_deb,
         )
+        anchors = cell2["anchors"]
 
-        # Cell 3：低維流形（PCA + UMAP）與高維成對幾何
-        logger.info("[%s] Cell 3：計算高維成對指標與 PCA/UMAP 3D 流形...", model_name)
+        # Cell 3：低維流形（PCA + UMAP）與高維成對幾何（鎖定 peak_alignment_layer）
+        logger.info(
+            "[%s] Cell 3：計算中心化高維指標與 PCA/UMAP 3D 流形 (peak=L%d, crossover=L%d)...",
+            model_name, anchors.peak_alignment_layer, anchors.crossover_layer,
+        )
         cell3 = run_cell3_manifold(
             X_raw_py, X_raw_java, corpus.topics_raw, cell2["align_raw"],
             X_deb_py, X_deb_java, corpus.topics_deb, cell2["align_deb"],
@@ -1063,15 +1399,18 @@ def run_single_model_pipeline(
             num_layers=num_layers,
             d_model=d_model,
             model_out_dir=model_out_dir,
+            anchors=anchors,
             umap_random_state=config.umap_random_state,
         )
 
-        # Cell 4：Activation Steering 掃描
-        steer_layer = cell2["align_raw"].best_cka_layer
-        logger.info("[%s] Cell 4：執行 Activation Steering 掃描 (layer=%d)...", model_name, steer_layer)
+        # Cell 4：三層靶點 × 雙向 Activation Steering 掃描
+        logger.info(
+            "[%s] Cell 4：執行三層靶點雙向 Steering (crossover=L%d, peak=L%d, late=L%d)...",
+            model_name, anchors.crossover_layer, anchors.peak_alignment_layer, anchors.late_control_layer,
+        )
         cell4 = run_cell4_steering(
             model, tokenizer, corpus,
-            steer_layer=steer_layer,
+            anchors=anchors,
             run_id=resolved_run_id,
             model_name=model_name,
             num_layers=num_layers,
@@ -1087,12 +1426,14 @@ def run_single_model_pipeline(
             "num_layers": num_layers,
             "d_model": d_model,
             "model_out_dir": model_out_dir,
+            "anchors": anchors,
             "cell2_df": cell2["df"],
             "cell3_df": cell3["df"],
             "cell4_df": cell4["df"],
         }
         if return_figures:
             result_payload["cell2_fig"] = cell2["fig"]
+            result_payload["cell2_heatmap"] = cell2["fig_heatmap"]
             result_payload["cell3_figures"] = cell3["figures"]
         return result_payload
 
@@ -1146,47 +1487,87 @@ def aggregate_run_summary(run_dir: Path) -> pd.DataFrame:
         df_m = pd.read_csv(manifold_csv)
         df_s = pd.read_csv(steer_csv)
 
+        anchors_json = mdir / "alignment_anchors.json"
+        anchors_data = json.loads(anchors_json.read_text(encoding="utf-8")) if anchors_json.exists() else {}
+
         run_id = str(df_a["run_id"].iloc[0])
         num_layers = int(df_a["num_layers"].iloc[0])
         d_model = int(df_a["d_model"].iloc[0])
 
-        # --- 實驗一：幾何對齊峰值 ---
+        # --- 實驗一：中心化檢索與幾何對齊峰值 ---
         a_raw = df_a[df_a["corpus_variant"] == "parallel"]
         a_deb = df_a[df_a["corpus_variant"] == "debiased"]
 
-        raw_best_row = a_raw.loc[a_raw["linear_cka"].idxmax()]
-        deb_best_row = a_deb.loc[a_deb["linear_cka"].idxmax()]
-        mean_cka_drop = float(a_deb["cka_drop_vs_parallel"].mean())
+        pk_layer = int(anchors_data.get("peak_alignment_layer", a_deb.loc[a_deb["linear_cka"].idxmax(), "layer_idx"]))
+        pk_rel = float(anchors_data.get("peak_alignment_rel_depth", pk_layer / max(num_layers - 1, 1)))
+        cr_layer = int(anchors_data.get("crossover_layer", num_layers // 2))
+        cr_rel = float(anchors_data.get("crossover_rel_depth", cr_layer / max(num_layers - 1, 1)))
+        has_cross = bool(anchors_data.get("has_crossover", False))
 
-        # --- 實驗三：高維流形同構檢索（取 best_cka 層） ---
-        m_raw = df_m[(df_m["corpus_variant"] == "parallel") & (df_m["layer_role"] == "best_cka")]
-        m_deb = df_m[(df_m["corpus_variant"] == "debiased") & (df_m["layer_role"] == "best_cka")]
+        deb_pk_row = a_deb[a_deb["layer_idx"] == pk_layer].iloc[0]
+        raw_pk_top1 = float(a_raw["top1_acc"].max()) if "top1_acc" in a_raw.columns else float("nan")
+        deb_pk_top1 = float(deb_pk_row["top1_acc"]) if "top1_acc" in a_deb.columns else float("nan")
+        deb_pk_top3 = float(deb_pk_row["top3_acc"]) if "top3_acc" in a_deb.columns else float("nan")
+        deb_pk_delta = float(deb_pk_row["delta_struct"]) if "delta_struct" in a_deb.columns else float("nan")
 
-        raw_top1_acc = float(m_raw["is_top1_cross_lingual_nn"].mean())
-        deb_top1_acc = float(m_deb["is_top1_cross_lingual_nn"].mean())
-        raw_mean_cos = float(m_raw["highd_cosine_sim"].mean())
-        deb_mean_cos = float(m_deb["highd_cosine_sim"].mean())
+        # --- 實驗三：同層（peak_alignment）中心化高維餘弦相似度 ---
+        peak_role_name = "peak_alignment" if "peak_alignment" in set(df_m["layer_role"]) else "best_cka"
+        m_raw = df_m[(df_m["corpus_variant"] == "parallel") & (df_m["layer_role"] == peak_role_name)]
+        m_deb = df_m[(df_m["corpus_variant"] == "debiased") & (df_m["layer_role"] == peak_role_name)]
+        raw_mean_cos = float(m_raw["highd_cosine_sim"].mean()) if len(m_raw) > 0 else 0.0
+        deb_mean_cos = float(m_deb["highd_cosine_sim"].mean()) if len(m_deb) > 0 else 0.0
 
-        # --- 實驗二：跨語言 Steering 成效與穩定性 ---
+        # --- 實驗二：三層靶點 × 雙向 Steering 成效與穩定性 ---
         baseline_df = df_s[df_s["alpha"] == 0.0]
-        baseline_score_mean = (
+        baseline_func = (
             float(baseline_df["functional_score_code_only"].mean())
             if len(baseline_df) > 0
             else float(df_s["functional_score_code_only"].mean())
         )
+        baseline_loop = (
+            float(baseline_df["imperative_loop_count"].mean())
+            if ("imperative_loop_count" in df_s.columns and len(baseline_df) > 0)
+            else 0.0
+        )
 
-        # 在 compilable == True 條件下，尋找平均 functional_score_code_only 最高的 alpha
-        comp_df = df_s[df_s["compilable"] == True]  # noqa: E712
-        if len(comp_df) > 0:
-            per_alpha_comp_score = comp_df.groupby("alpha")["functional_score_code_only"].mean()
-            best_alpha = float(per_alpha_comp_score.idxmax())
-            best_alpha_all = df_s[df_s["alpha"] == best_alpha]
-            best_score_mean = float(per_alpha_comp_score.loc[best_alpha])
-            best_compile_rate = float(best_alpha_all["compilable"].mean())
-        else:
-            best_alpha = 0.0
-            best_score_mean = 0.0
-            best_compile_rate = 0.0
+        role_metrics: dict[str, float] = {}
+        for role_full, role_short in (
+            ("crossover", "cross"),
+            ("peak_alignment", "peak"),
+            ("late_control", "late"),
+        ):
+            r_df = df_s[df_s["target_layer_role"] == role_full] if "target_layer_role" in df_s.columns else df_s
+            if len(r_df) == 0:
+                role_metrics[f"{role_short}_pos_func_gain"] = 0.0
+                role_metrics[f"{role_short}_neg_loop_gain"] = 0.0
+                role_metrics[f"{role_short}_compile_rate"] = 0.0
+                continue
+
+            r_base = r_df[r_df["alpha"] == 0.0]
+            r_base_func = float(r_base["functional_score_code_only"].mean()) if len(r_base) > 0 else baseline_func
+            r_base_loop = (
+                float(r_base["imperative_loop_count"].mean())
+                if ("imperative_loop_count" in r_df.columns and len(r_base) > 0)
+                else baseline_loop
+            )
+
+            pos_comp = r_df[(r_df["alpha"] > 0.0) & (r_df["compilable"] == True)]  # noqa: E712
+            if len(pos_comp) > 0:
+                best_pos_func = float(pos_comp.groupby("alpha")["functional_score_code_only"].mean().max())
+                pos_gain = best_pos_func - r_base_func
+            else:
+                pos_gain = 0.0
+
+            neg_comp = r_df[(r_df["alpha"] < 0.0) & (r_df["compilable"] == True)]  # noqa: E712
+            if len(neg_comp) > 0 and "imperative_loop_count" in r_df.columns:
+                best_neg_loop = float(neg_comp.groupby("alpha")["imperative_loop_count"].mean().max())
+                neg_loop_gain = best_neg_loop - r_base_loop
+            else:
+                neg_loop_gain = 0.0
+
+            role_metrics[f"{role_short}_pos_func_gain"] = round(pos_gain, 4)
+            role_metrics[f"{role_short}_neg_loop_gain"] = round(neg_loop_gain, 4)
+            role_metrics[f"{role_short}_compile_rate"] = round(float(r_df["compilable"].mean()), 4)
 
         overall_trunc_rate = float(df_s["is_truncated"].mean())
 
@@ -1195,23 +1576,22 @@ def aggregate_run_summary(run_dir: Path) -> pd.DataFrame:
             "model": model_name,
             "num_layers": num_layers,
             "d_model": d_model,
-            "raw_best_cka_layer": int(raw_best_row["layer_idx"]),
-            "raw_best_cka_rel_depth": round(float(raw_best_row["rel_depth"]), 4),
-            "raw_max_cka": round(float(raw_best_row["linear_cka"]), 4),
-            "raw_min_disparity": round(float(a_raw["procrustes_disparity"].min()), 4),
-            "deb_best_cka_layer": int(deb_best_row["layer_idx"]),
-            "deb_best_cka_rel_depth": round(float(deb_best_row["rel_depth"]), 4),
-            "deb_max_cka": round(float(deb_best_row["linear_cka"]), 4),
-            "deb_min_disparity": round(float(a_deb["procrustes_disparity"].min()), 4),
-            "mean_cka_drop_debiased": round(mean_cka_drop, 4),
-            "raw_top1_nn_accuracy": round(raw_top1_acc, 4),
-            "deb_top1_nn_accuracy": round(deb_top1_acc, 4),
-            "raw_mean_highd_cosine_sim": round(raw_mean_cos, 4),
-            "deb_mean_highd_cosine_sim": round(deb_mean_cos, 4),
-            "baseline_func_score_mean": round(baseline_score_mean, 4),
-            "best_steered_alpha": best_alpha,
-            "best_steered_func_score_mean": round(best_score_mean, 4),
-            "best_steered_compile_rate": round(best_compile_rate, 4),
+            "has_crossover": has_cross,
+            "crossover_layer": cr_layer,
+            "crossover_rel_depth": round(cr_rel, 4),
+            "peak_alignment_layer": pk_layer,
+            "peak_alignment_rel_depth": round(pk_rel, 4),
+            "raw_peak_top1_acc": round(raw_pk_top1, 4),
+            "deb_peak_top1_acc": round(deb_pk_top1, 4),
+            "deb_peak_top3_acc": round(deb_pk_top3, 4),
+            "deb_peak_delta_struct": round(deb_pk_delta, 4),
+            "raw_max_cka": round(float(a_raw["linear_cka"].max()), 4),
+            "deb_max_cka": round(float(a_deb["linear_cka"].max()), 4),
+            "raw_peak_mean_highd_cos": round(raw_mean_cos, 4),
+            "deb_peak_mean_highd_cos": round(deb_mean_cos, 4),
+            "baseline_func_score_mean": round(baseline_func, 4),
+            "baseline_loop_count_mean": round(baseline_loop, 4),
+            **role_metrics,
             "overall_truncation_rate": round(overall_trunc_rate, 4),
         })
 

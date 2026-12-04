@@ -375,6 +375,244 @@ def select_key_layer(alignment: AlignmentResult, strategy: str = "best_cka") -> 
         raise ValueError(f"未知的 strategy：'{strategy}'，可選 'best_cka' / 'best_disp' / 'mid'。")
 
 
+def mean_center_and_normalize_pair(
+    X_py: np.ndarray | torch.Tensor,
+    X_java: np.ndarray | torch.Tensor,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    對同層的 Python 與 Java 向量（各 [N, d]）執行逐層 Mean-Centering 與 L2 正規化：
+      1. 合併 H = [X_py; X_java] ∈ R^{2N × d}
+      2. 扣除共同平均向量 μ = mean(H, axis=0)（消除 Anchor Token 造成的各向異性偏置）
+      3. 逐列執行 L2 正規化
+
+    Returns
+    -------
+    (py_unit, java_unit) : 各為 shape [N, d] 之 float64 單位向量矩陣
+    """
+    py_np = X_py.detach().cpu().numpy() if isinstance(X_py, torch.Tensor) else np.asarray(X_py)
+    ja_np = X_java.detach().cpu().numpy() if isinstance(X_java, torch.Tensor) else np.asarray(X_java)
+    py_np = py_np.astype(np.float64, copy=False)
+    ja_np = ja_np.astype(np.float64, copy=False)
+    assert py_np.shape == ja_np.shape, (
+        f"X_py 與 X_java shape 不一致：{py_np.shape} vs {ja_np.shape}"
+    )
+
+    n = py_np.shape[0]
+    joint = np.vstack([py_np, ja_np])
+    centered = joint - joint.mean(axis=0, keepdims=True)
+    norms = np.linalg.norm(centered, axis=1, keepdims=True)
+    unit = centered / np.maximum(norms, 1e-12)
+    return unit[:n], unit[n:]
+
+
+def _bidirectional_topk_hits(sim_matrix: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """
+    從 N×N 跨語言相似度矩陣計算 Py→Java 與 Java→Py 各自的 Top-k 命中布林陣列。
+    """
+    n = sim_matrix.shape[0]
+    k_eff = min(k, n)
+    arange = np.arange(n)
+
+    # Py -> Java (row-wise)
+    row_top = np.argsort(-sim_matrix, axis=1)[:, :k_eff]
+    p2j_hits = (row_top == arange[:, None]).any(axis=1)
+
+    # Java -> Py (col-wise)
+    col_top = np.argsort(-sim_matrix, axis=0)[:k_eff, :]
+    j2p_hits = (col_top == arange[None, :]).any(axis=0)
+
+    return p2j_hits.astype(bool), j2p_hits.astype(bool)
+
+
+@dataclass
+class CenteredRetrievalResult:
+    """
+    單一語料變體（parallel 或 debiased）之逐層中心化檢索與 Q2–Q4 幾何分析結果。
+    """
+    top1_acc:                   np.ndarray  # [L] 雙向平均 Top-1 準確率
+    top3_acc:                   np.ndarray  # [L] 雙向平均 Top-3 準確率
+    top1_sub8_mean:             np.ndarray  # [L] 8/12 子集抽樣 Top-1 均值
+    top1_sub8_std:              np.ndarray  # [L] 8/12 子集抽樣 Top-1 標準差
+    q2_cross_lang_same_logic:   np.ndarray  # [L] Q2：跨語言、同邏輯（對角線平均）
+    q3_same_lang_diff_logic:    np.ndarray  # [L] Q3：同語言、不同邏輯（非對角線平均）
+    q4_cross_lang_diff_logic:   np.ndarray  # [L] Q4：跨語言、不同邏輯（非對角線平均）
+    delta_struct:               np.ndarray  # [L] Q2 - Q3 結構優勢差
+    topic_top1_hits_p2j:        np.ndarray  # [N, L] bool，Py→Java 逐題 Top-1 命中矩陣
+    topic_top1_hits_j2p:        np.ndarray  # [N, L] bool，Java→Py 逐題 Top-1 命中矩陣
+    num_layers:                 int
+    num_samples:                int
+
+
+def compute_centered_retrieval_layerwise(
+    X_py_all: torch.Tensor | np.ndarray,
+    X_java_all: torch.Tensor | np.ndarray,
+    *,
+    subset_size: int = 8,
+    n_subsamples: int = 30,
+    seed: int = 42,
+) -> CenteredRetrievalResult:
+    """
+    逐層執行 Mean-Centering 後，計算跨語言雙向 Top-1/Top-3 檢索準確率、
+    Q2–Q4 象限平均餘弦相似度、Δ_struct = Q2 - Q3、子集抽樣誤差帶與逐題命中矩陣。
+    """
+    py_np = X_py_all.detach().cpu().numpy() if isinstance(X_py_all, torch.Tensor) else np.asarray(X_py_all)
+    ja_np = X_java_all.detach().cpu().numpy() if isinstance(X_java_all, torch.Tensor) else np.asarray(X_java_all)
+    assert py_np.shape == ja_np.shape and py_np.ndim == 3, (
+        f"預期 [N, L, d] 張量，實際：{py_np.shape} vs {ja_np.shape}"
+    )
+    N, L, _ = py_np.shape
+    off_mask = ~np.eye(N, dtype=bool)
+    sub_k = min(subset_size, N)
+
+    # 預先固定 30 組無放回子集索引（每層共用同組抽樣索引以降低層間雜訊）
+    rng = np.random.default_rng(seed)
+    subsets = [rng.choice(N, size=sub_k, replace=False) for _ in range(n_subsamples)]
+
+    top1_acc = np.zeros(L, dtype=np.float64)
+    top3_acc = np.zeros(L, dtype=np.float64)
+    top1_sub8_mean = np.zeros(L, dtype=np.float64)
+    top1_sub8_std = np.zeros(L, dtype=np.float64)
+    q2 = np.zeros(L, dtype=np.float64)
+    q3 = np.zeros(L, dtype=np.float64)
+    q4 = np.zeros(L, dtype=np.float64)
+    hits_p2j = np.zeros((N, L), dtype=bool)
+    hits_j2p = np.zeros((N, L), dtype=bool)
+
+    for l_idx in range(L):
+        py_hat, ja_hat = mean_center_and_normalize_pair(py_np[:, l_idx, :], ja_np[:, l_idx, :])
+        sim_cross = py_hat @ ja_hat.T  # [N, N]
+        sim_py = py_hat @ py_hat.T     # [N, N]
+        sim_ja = ja_hat @ ja_hat.T     # [N, N]
+
+        p2j_1, j2p_1 = _bidirectional_topk_hits(sim_cross, k=1)
+        p2j_3, j2p_3 = _bidirectional_topk_hits(sim_cross, k=3)
+        hits_p2j[:, l_idx] = p2j_1
+        hits_j2p[:, l_idx] = j2p_1
+
+        top1_acc[l_idx] = 0.5 * (float(p2j_1.mean()) + float(j2p_1.mean()))
+        top3_acc[l_idx] = 0.5 * (float(p2j_3.mean()) + float(j2p_3.mean()))
+
+        q2[l_idx] = float(np.diag(sim_cross).mean())
+        if N > 1:
+            q3[l_idx] = 0.5 * (float(sim_py[off_mask].mean()) + float(sim_ja[off_mask].mean()))
+            q4[l_idx] = float(sim_cross[off_mask].mean())
+        else:
+            q3[l_idx] = 0.0
+            q4[l_idx] = 0.0
+
+        # 子集抽樣穩定度（於 8×8 子矩陣內計算雙向 Top-1）
+        sub_scores = np.empty(n_subsamples, dtype=np.float64)
+        for s_i, idx_sub in enumerate(subsets):
+            sub_sim = sim_cross[np.ix_(idx_sub, idx_sub)]
+            sp1, sj1 = _bidirectional_topk_hits(sub_sim, k=1)
+            sub_scores[s_i] = 0.5 * (float(sp1.mean()) + float(sj1.mean()))
+        top1_sub8_mean[l_idx] = float(sub_scores.mean())
+        top1_sub8_std[l_idx] = float(sub_scores.std(ddof=0))
+
+    return CenteredRetrievalResult(
+        top1_acc=top1_acc,
+        top3_acc=top3_acc,
+        top1_sub8_mean=top1_sub8_mean,
+        top1_sub8_std=top1_sub8_std,
+        q2_cross_lang_same_logic=q2,
+        q3_same_lang_diff_logic=q3,
+        q4_cross_lang_diff_logic=q4,
+        delta_struct=q2 - q3,
+        topic_top1_hits_p2j=hits_p2j,
+        topic_top1_hits_j2p=hits_j2p,
+        num_layers=L,
+        num_samples=N,
+    )
+
+
+def compute_q1_same_lang_same_logic_layerwise(
+    X_raw_py_all: torch.Tensor | np.ndarray,
+    X_deb_py_all: torch.Tensor | np.ndarray,
+) -> np.ndarray:
+    """
+    計算 Q1（同語言、同邏輯 — 天花板線）：
+    逐層將同語言 Python 的 parallel 與 debiased 共 2N 個向量於合併空間中心化並 L2 正規化，
+    取同題對角線餘弦相似度平均，回傳 shape [L]。
+    """
+    raw_np = X_raw_py_all.detach().cpu().numpy() if isinstance(X_raw_py_all, torch.Tensor) else np.asarray(X_raw_py_all)
+    deb_np = X_deb_py_all.detach().cpu().numpy() if isinstance(X_deb_py_all, torch.Tensor) else np.asarray(X_deb_py_all)
+    assert raw_np.shape == deb_np.shape and raw_np.ndim == 3
+    _, L, _ = raw_np.shape
+    q1 = np.zeros(L, dtype=np.float64)
+    for l_idx in range(L):
+        raw_hat, deb_hat = mean_center_and_normalize_pair(raw_np[:, l_idx, :], deb_np[:, l_idx, :])
+        q1[l_idx] = float(np.sum(raw_hat * deb_hat, axis=1).mean())
+    return q1
+
+
+@dataclass
+class AlignmentAnchors:
+    """
+    Cell 2 輸出給下游（Cell 3 & Cell 4）的三個關鍵錨點層。
+    """
+    crossover_layer:          int
+    crossover_rel_depth:      float
+    has_crossover:            bool
+    peak_alignment_layer:     int
+    peak_alignment_rel_depth: float
+    late_control_layer:       int
+    late_control_rel_depth:   float
+
+
+def select_alignment_anchors(
+    deb_retrieval: CenteredRetrievalResult,
+    num_layers: int,
+) -> AlignmentAnchors:
+    """
+    依修訂規格從 debiased 組檢索結果判定三個關鍵錨點層：
+      1. crossover_layer：最早滿足 delta_struct(l) > 0 且連續至少 2 層成立之層數；
+         若無則 has_crossover=False，退回 rel_depth ∈ [0.25, 0.80] 內 delta_struct 最大層。
+      2. peak_alignment_layer：debiased 組 top1_acc 最高層（同分優先 delta_struct 較大，再同分取較深層）。
+      3. late_control_layer：固定 int(num_layers * 0.90)（上界 num_layers - 1）。
+    """
+    L = num_layers
+    denom = max(L - 1, 1)
+    delta = deb_retrieval.delta_struct
+    top1 = deb_retrieval.top1_acc
+
+    # 1. crossover_layer（連續 >= 2 層 delta_struct > 0）
+    has_crossover = False
+    crossover_layer = -1
+    for l_idx in range(L - 1):
+        if delta[l_idx] > 0.0 and delta[l_idx + 1] > 0.0:
+            has_crossover = True
+            crossover_layer = l_idx
+            break
+
+    if not has_crossover:
+        mid_candidates = [
+            l_idx for l_idx in range(L)
+            if 0.25 <= (l_idx / denom) <= 0.80
+        ]
+        if not mid_candidates:
+            mid_candidates = list(range(L))
+        crossover_layer = max(mid_candidates, key=lambda l_idx: (float(delta[l_idx]), l_idx))
+
+    # 2. peak_alignment_layer（top1 最高 → delta_struct 較大 → 較深層）
+    peak_alignment_layer = max(
+        range(L),
+        key=lambda l_idx: (round(float(top1[l_idx]), 12), float(delta[l_idx]), l_idx),
+    )
+
+    # 3. late_control_layer
+    late_control_layer = min(L - 1, max(0, int(L * 0.90)))
+
+    return AlignmentAnchors(
+        crossover_layer=int(crossover_layer),
+        crossover_rel_depth=round(float(crossover_layer / denom), 6),
+        has_crossover=bool(has_crossover),
+        peak_alignment_layer=int(peak_alignment_layer),
+        peak_alignment_rel_depth=round(float(peak_alignment_layer / denom), 6),
+        late_control_layer=int(late_control_layer),
+        late_control_rel_depth=round(float(late_control_layer / denom), 6),
+    )
+
+
 @dataclass
 class PairedHighDMetrics:
     """
@@ -382,7 +620,7 @@ class PairedHighDMetrics:
 
     Attributes
     ----------
-    cosine_sims     : shape [N]，同題目 Python 與 Java 原始高維向量的餘弦相似度
+    cosine_sims     : shape [N]，同題目 Python 與 Java 高維向量的餘弦相似度
     euclidean_dists : shape [N]，同題目 L2 正規化後高維向量的歐氏距離
     is_top1_nn      : shape [N] (bool)，在所有 Java 樣本中，與該 Python 樣本餘弦相似度最高者是否為同一題目
     """
@@ -394,30 +632,35 @@ class PairedHighDMetrics:
 def compute_paired_highd_metrics(
     X_py: np.ndarray | torch.Tensor,
     X_java: np.ndarray | torch.Tensor,
+    *,
+    mean_center: bool = False,
 ) -> PairedHighDMetrics:
     """
-    計算指定層中，成對 Python 與 Java 原始高維表徵的幾何同構指標：
+    計算指定層中，成對 Python 與 Java 高維表徵的幾何同構指標：
       - highd_cosine_sim
       - highd_euclidean_dist（L2 正規化後）
       - is_top1_cross_lingual_nn（Top-1 跨語言最近鄰檢索命中）
 
     Parameters
     ----------
-    X_py   : shape [N, d] — Python 樣本高維表徵
-    X_java : shape [N, d] — Java 樣本高維表徵（與 X_py 題目順序對齊）
+    X_py        : shape [N, d] — Python 樣本高維表徵
+    X_java      : shape [N, d] — Java 樣本高維表徵（與 X_py 題目順序對齊）
+    mean_center : 是否先對 [X_py; X_java] 執行逐層 Mean-Centering 再正規化（Cell 3 預設開啟）
     """
-    py_np = X_py.detach().cpu().numpy() if isinstance(X_py, torch.Tensor) else np.asarray(X_py)
-    ja_np = X_java.detach().cpu().numpy() if isinstance(X_java, torch.Tensor) else np.asarray(X_java)
-    py_np = py_np.astype(np.float64, copy=False)
-    ja_np = ja_np.astype(np.float64, copy=False)
-    assert py_np.shape == ja_np.shape, (
-        f"X_py 與 X_java shape 不一致：{py_np.shape} vs {ja_np.shape}"
-    )
-
-    py_norms = np.linalg.norm(py_np, axis=1, keepdims=True)
-    ja_norms = np.linalg.norm(ja_np, axis=1, keepdims=True)
-    py_unit = py_np / np.maximum(py_norms, 1e-12)
-    ja_unit = ja_np / np.maximum(ja_norms, 1e-12)
+    if mean_center:
+        py_unit, ja_unit = mean_center_and_normalize_pair(X_py, X_java)
+    else:
+        py_np = X_py.detach().cpu().numpy() if isinstance(X_py, torch.Tensor) else np.asarray(X_py)
+        ja_np = X_java.detach().cpu().numpy() if isinstance(X_java, torch.Tensor) else np.asarray(X_java)
+        py_np = py_np.astype(np.float64, copy=False)
+        ja_np = ja_np.astype(np.float64, copy=False)
+        assert py_np.shape == ja_np.shape, (
+            f"X_py 與 X_java shape 不一致：{py_np.shape} vs {ja_np.shape}"
+        )
+        py_norms = np.linalg.norm(py_np, axis=1, keepdims=True)
+        ja_norms = np.linalg.norm(ja_np, axis=1, keepdims=True)
+        py_unit = py_np / np.maximum(py_norms, 1e-12)
+        ja_unit = ja_np / np.maximum(ja_norms, 1e-12)
 
     # N x N 跨語言餘弦相似度矩陣
     sim_matrix = py_unit @ ja_unit.T
@@ -425,7 +668,7 @@ def compute_paired_highd_metrics(
     euclidean_dists = np.linalg.norm(py_unit - ja_unit, axis=1).astype(np.float64)
 
     nn_indices = np.argmax(sim_matrix, axis=1)
-    is_top1_nn = (nn_indices == np.arange(py_np.shape[0])).astype(bool)
+    is_top1_nn = (nn_indices == np.arange(py_unit.shape[0])).astype(bool)
 
     return PairedHighDMetrics(
         cosine_sims=cosine_sims,
@@ -645,6 +888,15 @@ def total_functional_score(counts: dict[str, int]) -> int:
     return sum(counts.values())
 
 
+def count_imperative_loops(code: str) -> int:
+    """
+    剝除 Java 註解後，統計命令式迴圈關鍵字（for (...) / while (...)）出現次數，
+    供負向 Steering (-α) 量化是否成功從函數式推回命令式風格。
+    """
+    clean_code = strip_java_comments(code)
+    return len(re.findall(r"\b(?:for|while)\s*\(", clean_code))
+
+
 # ---------------------------------------------------------------------------
 # C-4. KL 散度評估（生成詞彙分布）
 # ---------------------------------------------------------------------------
@@ -771,10 +1023,49 @@ def truncate_at_class_close(full_code: str) -> str:
     return full_code
 
 
-def verify_java_compilable(java_code: str, source_version: str = "8") -> tuple[bool, str]:
+STANDARD_STEERING_JAVA_IMPORTS = (
+    "import java.util.*;\n"
+    "import java.util.stream.*;\n"
+)
+
+
+def wrap_java_with_standard_imports(java_code: str) -> str:
+    """
+    為 Steering 評測專用的中性 Java 程式碼於編譯前自動補上標準 import 區塊
+    （java.util.* 與 java.util.stream.*），避免模型使用合法 Stream/Collectors
+    卻因中性 Prompt 未宣告 import 而被誤判編譯失敗。
+    """
+    stripped = java_code.lstrip()
+    if stripped.startswith("package "):
+        first_nl = java_code.find("\n")
+        if first_nl != -1:
+            return java_code[: first_nl + 1] + STANDARD_STEERING_JAVA_IMPORTS + java_code[first_nl + 1 :]
+    return STANDARD_STEERING_JAVA_IMPORTS + java_code
+
+
+def _build_javac_cmd(javac_bin: str, files: Sequence[Path], source_version: str | None) -> list[str]:
+    """組裝 javac 命令；source_version=None 時不鎖定 Java 版本（供 Steering 生成碼驗證）。"""
+    cmd = [javac_bin]
+    if source_version is not None:
+        cmd.extend(["-source", source_version, "-target", source_version, "-Xlint:-options"])
+    cmd.extend(str(f) for f in files)
+    return cmd
+
+
+def verify_java_compilable(
+    java_code: str,
+    source_version: str | None = None,
+    *,
+    inject_standard_imports: bool = False,
+) -> tuple[bool, str]:
     """
     將 java_code 寫入臨時檔案並用 javac 驗證可編譯性。
     除檢查 returncode == 0 外，必須確認實際產生 .class 檔案，防止空檔案或純註解假陽性。
+
+    Notes
+    -----
+    - parallel/debiased 語料庫由 scripts/verify_corpus.py 嚴格以 -source 8 -target 8 驗證。
+    - Steering 生成程式碼預設 source_version=None（Java 8 以上皆可），並可開啟 inject_standard_imports。
 
     Returns
     -------
@@ -783,21 +1074,16 @@ def verify_java_compilable(java_code: str, source_version: str = "8") -> tuple[b
       success=False 附帶 javac 錯誤輸出或缺失 .class 說明
     """
     javac_bin = _find_javac()
+    code_to_compile = wrap_java_with_standard_imports(java_code) if inject_standard_imports else java_code
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        class_name = _extract_public_class_name(java_code) or "SteeredOutput"
+        class_name = _extract_public_class_name(code_to_compile) or "SteeredOutput"
         java_file = Path(tmpdir) / f"{class_name}.java"
-        java_file.write_text(java_code, encoding="utf-8")
+        java_file.write_text(code_to_compile, encoding="utf-8")
 
         try:
             result = subprocess.run(
-                [
-                    javac_bin,
-                    "-source", source_version,
-                    "-target", source_version,
-                    "-Xlint:-options",
-                    str(java_file),
-                ],
+                _build_javac_cmd(javac_bin, [java_file], source_version),
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -816,7 +1102,9 @@ def verify_java_compilable(java_code: str, source_version: str = "8") -> tuple[b
 
 def verify_java_batch_compilable(
     java_codes: Sequence[str],
-    source_version: str = "8",
+    source_version: str | None = None,
+    *,
+    inject_standard_imports: bool = False,
 ) -> list[tuple[bool, str]]:
     """
     將同一 Prompt 的 K 份完整 Java 程式碼各自替換為獨立類別名（SteeredOut_0 ~ SteeredOut_{K-1}），
@@ -835,11 +1123,12 @@ def verify_java_batch_compilable(
         for idx, code in enumerate(java_codes):
             cname = f"SteeredOut_{idx}"
             class_names.append(cname)
+            wrapped = wrap_java_with_standard_imports(code) if inject_standard_imports else code
             # 將第一個 class <name> 替換為獨立類別名，避免同目錄編譯衝突
             renamed = re.sub(
                 r"\b((?:public\s+)?class\s+)\w+",
                 rf"\g<1>{cname}",
-                code,
+                wrapped,
                 count=1,
             )
             jfile = tmp_path / f"{cname}.java"
@@ -848,13 +1137,7 @@ def verify_java_batch_compilable(
 
         try:
             result = subprocess.run(
-                [
-                    javac_bin,
-                    "-source", source_version,
-                    "-target", source_version,
-                    "-Xlint:-options",
-                    *[str(f) for f in java_files],
-                ],
+                _build_javac_cmd(javac_bin, java_files, source_version),
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -873,7 +1156,14 @@ def verify_java_batch_compilable(
             pass
 
     # 批次編譯失敗時退回逐檔驗證，精確取得每份程式碼的報錯訊息
-    return [verify_java_compilable(code, source_version=source_version) for code in java_codes]
+    return [
+        verify_java_compilable(
+            code,
+            source_version=source_version,
+            inject_standard_imports=inject_standard_imports,
+        )
+        for code in java_codes
+    ]
 
 
 def _find_javac() -> str:
@@ -950,6 +1240,8 @@ class SteeringEvalResult:
     has_class_artifact:         bool = False
     generated_tokens:           int = 0
     is_truncated:               bool = False
+    imperative_loop_count:      int = 0
+    raw_generated_text:         str = ""
 
 
 def _measure_generated_tokens(
@@ -981,7 +1273,7 @@ def evaluate_steering_sweep(
     prompt: str,
     delta_v: torch.Tensor,
     layer_idx: int,
-    alphas: Sequence[float] = (0.0, 0.05, 0.10, 0.15, 0.25, 0.40),
+    alphas: Sequence[float] = (-0.40, -0.20, 0.0, 0.20, 0.40),
     max_new_tokens: int = 160,
     device: str = "cuda",
     keywords: Sequence[str] = FUNCTIONAL_JAVA_KEYWORDS,
@@ -1046,11 +1338,13 @@ def evaluate_steering_sweep(
         eos_ids = set()
 
     generated_texts: list[str] = []
+    raw_generated_texts: list[str] = []
     full_codes: list[str] = []
     counts_list: list[dict[str, int]] = []
     scores_code_list: list[int] = []
     scores_raw_list: list[int] = []
     unique_apis_list: list[int] = []
+    loop_counts_list: list[int] = []
     gen_tokens_list: list[int] = []
     truncated_list: list[bool] = []
 
@@ -1072,18 +1366,25 @@ def evaluate_steering_sweep(
         counts_raw = count_functional_keywords(trimmed_gen, keywords, strip_comments=False)
         score_raw = total_functional_score(counts_raw)
         unique_apis = sum(1 for v in counts_code.values() if v > 0)
+        loop_cnt = count_imperative_loops(trimmed_gen)
 
         generated_texts.append(trimmed_gen)
+        raw_generated_texts.append(raw_gen)
         full_codes.append(full_code)
         counts_list.append(counts_code)
         scores_code_list.append(score_code)
         scores_raw_list.append(score_raw)
         unique_apis_list.append(unique_apis)
+        loop_counts_list.append(loop_cnt)
         gen_tokens_list.append(gen_tok_count)
         truncated_list.append(is_trunc)
 
-    # 單次 javac 批次編譯驗證（含 .class 產物檢查）
-    compile_outcomes = verify_java_batch_compilable(full_codes)
+    # Steering 評測：自動補標準 java.util.* / java.util.stream.* 匯入，且不限制 Java 8 版本（Java 8+ 皆可）
+    compile_outcomes = verify_java_batch_compilable(
+        full_codes,
+        source_version=None,
+        inject_standard_imports=True,
+    )
 
     results: list[SteeringEvalResult] = []
     for i, alpha in enumerate(alphas):
@@ -1102,6 +1403,8 @@ def evaluate_steering_sweep(
             has_class_artifact=compilable,
             generated_tokens=gen_tokens_list[i],
             is_truncated=truncated_list[i],
+            imperative_loop_count=loop_counts_list[i],
+            raw_generated_text=raw_generated_texts[i],
         ))
 
     return results
@@ -1288,5 +1591,45 @@ Here is an explanation outside the class: .stream().filter()
     tok_c2, tr2 = _measure_generated_tokens([10, 11, 12, 13, 14], {2}, 0, max_new_tokens=5)
     assert tok_c2 == 5 and tr2 is True, f"撞上限未遇 EOS 應為截斷：{(tok_c2, tr2)}"
     print("  高維成對幾何與截斷偵測測試通過  ✅")
+
+    # ------------------------------------------------------------------
+    # Test J：逐層中心化檢索、Q1–Q4、三錨點判定、迴圈計數與 Java 8+ 包裝編譯
+    # ------------------------------------------------------------------
+    print("\n=== Test J：中心化檢索、三錨點判定與 Steering Java 8+ 編譯包裝 ===")
+    # 構造帶強共通偏置（模擬 Anchor Anisotropy）的測試張量
+    shared_bias = np.full((1, 1, 128), 50.0, dtype=np.float32)
+    base_py = rng.standard_normal((12, 10, 128)).astype(np.float32)
+    base_ja = np.copy(base_py)
+    # 淺層 0~3 加高雜訊（使 Q2 < Q3），層 4~9 低雜訊（使 Q2 > Q3）
+    for l_i in range(4):
+        base_ja[:, l_i, :] = rng.standard_normal((12, 128)).astype(np.float32) + 2.0
+    for l_i in range(4, 10):
+        base_ja[:, l_i, :] = base_py[:, l_i, :] + 0.05 * rng.standard_normal((12, 128)).astype(np.float32)
+
+    ret = compute_centered_retrieval_layerwise(base_py + shared_bias, base_ja + shared_bias, seed=42)
+    assert ret.top1_acc.shape == (10,) and ret.topic_top1_hits_p2j.shape == (12, 10)
+    assert ret.top1_acc[5] > 0.9, f"深層中心化 Top-1 應接近 1.0，實際：{ret.top1_acc[5]}"
+    q1_arr = compute_q1_same_lang_same_logic_layerwise(base_py + shared_bias, base_py + shared_bias + 0.01)
+    assert q1_arr.shape == (10,) and (q1_arr > 0.99).all()
+
+    anc = select_alignment_anchors(ret, num_layers=10)
+    assert anc.has_crossover is True and anc.crossover_layer == 4, f"預期 crossover=4，實際：{anc}"
+    assert anc.late_control_layer == 9
+    print(f"  Anchors = {anc}  ✅")
+
+    loop_code = "// for (int x : a) {}\nfor (int i = 0; i < 10; i++) { while (ok) { format(); } }"
+    assert count_imperative_loops(loop_code) == 2, "應精確計入 1 個 for 與 1 個 while"
+
+    modern_stream_java = """class StreamModern {
+    public static List<Integer> process(List<Integer> xs) {
+        var res = xs.stream().filter(x -> x > 0).collect(Collectors.toList());
+        return res;
+    }
+}"""
+    ok_modern, msg_modern = verify_java_compilable(
+        modern_stream_java, source_version=None, inject_standard_imports=True
+    )
+    assert ok_modern, f"Steering Java 8+ 包裝編譯應通過：{msg_modern}"
+    print("  中心化檢索、迴圈計數與 Java 8+ 包裝編譯測試通過  ✅")
 
     print("\n✅ 所有 geometry_metrics Smoke Test 通過！")

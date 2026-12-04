@@ -75,8 +75,8 @@ def parse_args() -> argparse.Namespace:
         "--alphas",
         type=float,
         nargs="+",
-        default=[0.0, 0.05, 0.10, 0.15, 0.25, 0.40],
-        help="Steering alpha 掃描係數清單",
+        default=[-0.40, -0.20, 0.0, 0.20, 0.40],
+        help="Steering 雙向 alpha 掃描係數清單（預設 -0.40 -0.20 0.0 0.20 0.40）",
     )
     parser.add_argument(
         "--max-new-tokens",

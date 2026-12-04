@@ -1,5 +1,4 @@
 import java.util.List;
-import java.util.stream.Collectors;
 
 class count_matching_prefixes {
     /**
