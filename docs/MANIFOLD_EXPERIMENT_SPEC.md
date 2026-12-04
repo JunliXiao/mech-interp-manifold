@@ -79,4 +79,4 @@
 
 ---
 
-> 有關各實驗指標之選擇權衡、第一輪至第二輪方法修訂理由，以及跨架構模型（Qwen / Llama / Mistral / Gemma / TAIDE）之實證分析討論，請參見 [METHODOLOGY_AND_FINDINGS.md](METHODOLOGY_AND_FINDINGS.md)。
+> 有關各實驗指標之白話幾何直覺與方法論取捨，請參見 [METHODOLOGY_GUIDE.md](METHODOLOGY_GUIDE.md)；有關跨架構模型（Qwen / Llama / Mistral / Gemma / TAIDE）之完整實證數據與機制案例分析，請參見 [EMPIRICAL_FINDINGS.md](EMPIRICAL_FINDINGS.md)。

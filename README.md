@@ -2,7 +2,7 @@
 
 本專案為 **Mechanistic Interpretability（機制可解釋性）假說驗證實驗**，探討大型語言模型（LLM）內部是否對「語意等價但語法相異的程式語言（Python 3.13 vs. Java 8）」建構出跨語言同構（Isomorphic）的高維幾何流形，並驗證是否能透過非侵入式 Activation Steering 進行跨語言風格遷移。
 
-核心實驗包含三個模組（理論假說與實驗規格見 [docs/MANIFOLD_EXPERIMENT_SPEC.md](docs/MANIFOLD_EXPERIMENT_SPEC.md)；方法演進、指標權衡與跨模型實證討論見 [docs/METHODOLOGY_AND_FINDINGS.md](docs/METHODOLOGY_AND_FINDINGS.md)）：
+核心實驗包含三個模組（理論假說與實驗規格見 [docs/MANIFOLD_EXPERIMENT_SPEC.md](docs/MANIFOLD_EXPERIMENT_SPEC.md)；方法論與幾何直覺白話指南見 [docs/METHODOLOGY_GUIDE.md](docs/METHODOLOGY_GUIDE.md)；跨模型實證發現與機制案例分析見 [docs/EMPIRICAL_FINDINGS.md](docs/EMPIRICAL_FINDINGS.md)）：
 1. **中心化檢索與幾何對齊（Cell 2）**：對原始命名（`parallel`）與 AST 去識別化（`debiased`）語料執行逐層 Mean-Centering，計算雙向 Top-1 / Top-3 檢索、Q1–Q4 四象限餘弦相似度、子集誤差帶、逐題命中熱力圖與 Thin-QR Procrustes / CKA，並自動輸出下游三錨點層。
 2. **同層低維流形視覺化（Cell 3）**：統一鎖定 `peak_alignment_layer`，以中心化高維向量計算成對距離與同層 PCA 3D / UMAP 3D 投影圖。
 3. **三層雙向 Activation Steering（Cell 4）**：由 Python 正負風格樣本提取方向向量，於中性 Java 開放式方法前綴上對三層靶點（`crossover` / `peak_alignment` / `late_control`）進行雙向 $\alpha \in [-0.4, +0.4]$ 掃描，同步量化去註解函數式分數、命令式迴圈數與可編譯性（`.class` 產物驗證）。
@@ -49,7 +49,8 @@ conda run -n llm-tools python scripts/run_batch_experiments.py \
 ├── README.md                          # 專案總覽與使用說明
 ├── docs/
 │   ├── MANIFOLD_EXPERIMENT_SPEC.md    # 機制同構性理論與實驗規格書
-│   └── METHODOLOGY_AND_FINDINGS.md    # 實驗方法演進、指標權衡與跨模型實證討論
+│   ├── METHODOLOGY_GUIDE.md           # 實驗方法論與高維幾何直覺白話指南
+│   └── EMPIRICAL_FINDINGS.md          # 跨模型實證發現與機制案例分析報告
 ├── corpus/                            # parallel / debiased / steering 測試語料
 ├── src/                               # hooks, geometry_metrics, pipeline 核心模組
 ├── scripts/                           # build_debiased_corpus, verify_corpus, run_batch_experiments
