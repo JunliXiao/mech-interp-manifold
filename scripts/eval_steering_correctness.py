@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+from datetime import datetime
 import json
 import shutil
 import subprocess
@@ -182,11 +183,123 @@ def run_single_test(
             return False, "timeout (>3s)"
 
 
+def _upsert_manifest_entries(run_dir: Path, rel_paths: list[str]) -> None:
+    """若 run_dir/manifest.json 存在，將新增的批次根目錄資料檔登記回 manifest.json。"""
+    manifest_path = run_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        artifacts = manifest.get("artifacts")
+        if not isinstance(artifacts, list):
+            return
+        by_rel = {item.get("rel_path"): item for item in artifacts if isinstance(item, dict)}
+        for rel_path in rel_paths:
+            p = Path(rel_path)
+            stem = p.stem
+            ext = p.suffix.lstrip(".").lower()
+            group = stem.split("_", 1)[0] if "_" in stem else stem
+            by_rel[rel_path] = {
+                "model": "_batch_root",
+                "category": "data",
+                "experiment_item": stem,
+                "experiment_base": stem,
+                "experiment_group": group,
+                "layer": "",
+                "layer_num": "",
+                "is_debiased": False,
+                "axis_name": "",
+                "file_type": ext,
+                "rel_path": rel_path,
+            }
+        manifest["artifacts"] = [by_rel[k] for k in sorted(by_rel)]
+        manifest["generated_at"] = datetime.now().isoformat(timespec="seconds")
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        print(f"WARN: 更新 manifest.json 失敗（{manifest_path}）：{exc}", file=sys.stderr)
+
+
+def _persist_run_results(
+    run_dir: Path,
+    axis_name: str,
+    model_records: dict[str, tuple[Path, list[dict[str, Any]]]],
+    run_rows: list[dict[str, Any]],
+) -> None:
+    """將 tests_passed / test_msg 回寫至各模型 steering_<axis>.{json,csv} 並輸出批次 correctness_summary.{json,csv}。"""
+    # 1. 回寫各模型 steering_<axis>.json 與 .csv
+    for model_name, (js_path, recs) in model_records.items():
+        js_path.write_text(json.dumps(recs, ensure_ascii=False, indent=2), encoding="utf-8")
+        csv_path = js_path.with_suffix(".csv")
+        if csv_path.is_file():
+            df_csv = pd.read_csv(csv_path)
+            if len(df_csv) == len(recs):
+                df_csv["tests_passed"] = [bool(r.get("tests_passed", False)) for r in recs]
+                df_csv["test_msg"] = [str(r.get("test_msg", "")) for r in recs]
+                df_csv.to_csv(csv_path, index=False, encoding="utf-8")
+
+    # 2. 產出批次層級 correctness_summary.csv 與 .json
+    df_run = pd.DataFrame(run_rows)
+    if len(df_run) == 0:
+        return
+
+    run_id = run_dir.name
+    cfg_path = run_dir / "run_config.json"
+    if cfg_path.is_file():
+        try:
+            run_id = str(json.loads(cfg_path.read_text(encoding="utf-8")).get("run_id") or run_id)
+        except Exception:
+            pass
+
+    by_model_rows: list[dict[str, Any]] = []
+    for model_name, grp in df_run.groupby("model", sort=False):
+        total = int(len(grp))
+        comp_cnt = int(grp["compilable"].sum())
+        pass_cnt = int(grp["tests_passed"].sum())
+        steered_func = grp[(grp["alpha"] > 0) & (grp["func_score"] > 0) & (grp["compilable"])]
+        by_model_rows.append({
+            "run_id": run_id,
+            "model": model_name,
+            "axis_name": axis_name,
+            "total": total,
+            "compilable_count": comp_cnt,
+            "compile_rate": round(comp_cnt / max(total, 1), 4),
+            "tests_passed_count": pass_cnt,
+            "pass_rate": round(pass_cnt / max(total, 1), 4),
+            "pass_given_compiled": round(pass_cnt / max(comp_cnt, 1), 4),
+            "steered_func_count": int(len(steered_func)),
+            "steered_func_passed": int(steered_func["tests_passed"].sum()),
+            "steered_func_pass_rate": (
+                round(float(steered_func["tests_passed"].mean()), 4) if len(steered_func) > 0 else None
+            ),
+        })
+
+    summary_csv = run_dir / "correctness_summary.csv"
+    summary_json = run_dir / "correctness_summary.json"
+    pd.DataFrame(by_model_rows).to_csv(summary_csv, index=False, encoding="utf-8")
+
+    payload = {
+        "schema_version": "1.0",
+        "run_id": run_id,
+        "axis_name": axis_name,
+        "evaluated_at": datetime.now().isoformat(timespec="seconds"),
+        "producer": "mech-interp-manifold/scripts/eval_steering_correctness.py",
+        "by_model": by_model_rows,
+    }
+    summary_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _upsert_manifest_entries(run_dir, ["correctness_summary.csv", "correctness_summary.json"])
+    print(f"已寫入單元測試結果：{summary_csv}、{summary_json}（並更新 {len(model_records)} 個模型的 steering_{axis_name}.{{json,csv}}）")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="離線驗證 Steering 生成碼之單元測試通過率")
     parser.add_argument("run_dirs", nargs="+", type=Path, help="outputs/run_* 目錄清單")
     parser.add_argument("--axis", default="imperative_vs_functional")
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument(
+        "--no-write",
+        action="store_true",
+        help="僅於終端機印出統計，不回寫 steering_*.{json,csv} 與 correctness_summary.{json,csv}",
+    )
     args = parser.parse_args()
 
     javac_bin = _find_javac()
@@ -196,8 +309,12 @@ def main() -> None:
 
     all_rows: list[dict[str, Any]] = []
     tasks: list[tuple[int, str, str]] = []
+    # 追蹤每筆 all_rows[idx] 對應的來源 run_dir 與原始 JSON record 參照，方便驗證完直接回寫
+    row_refs: list[tuple[Path, dict[str, Any]]] = []
+    records_by_run: dict[Path, dict[str, tuple[Path, list[dict[str, Any]]]]] = {}
 
     for run_dir in args.run_dirs:
+        records_by_run[run_dir] = {}
         cfg_path = run_dir / "run_config.json"
         if cfg_path.exists():
             models = json.loads(cfg_path.read_text(encoding="utf-8")).get("target_models", [])
@@ -209,9 +326,11 @@ def main() -> None:
             if not js_path.exists():
                 continue
             recs = json.loads(js_path.read_text(encoding="utf-8"))
+            records_by_run[run_dir][m] = (js_path, recs)
             for r in recs:
                 idx = len(all_rows)
                 row = {
+                    "run_dir": str(run_dir),
                     "model": r["model"],
                     "role": r.get("target_layer_role", "unknown"),
                     "layer": r["steer_layer"],
@@ -223,7 +342,10 @@ def main() -> None:
                     "tests_passed": False,
                     "test_msg": "not_compilable",
                 }
+                r["tests_passed"] = False
+                r["test_msg"] = "not_compilable"
                 all_rows.append(row)
+                row_refs.append((run_dir, r))
                 if row["compilable"] and r["prompt_id"] in prompts:
                     full_code = prompts[r["prompt_id"]] + r["generated_text"]
                     tasks.append((idx, r["prompt_id"], full_code))
@@ -240,6 +362,14 @@ def main() -> None:
             ok, msg = fut.result()
             all_rows[idx]["tests_passed"] = ok
             all_rows[idx]["test_msg"] = msg
+            _, raw_rec = row_refs[idx]
+            raw_rec["tests_passed"] = ok
+            raw_rec["test_msg"] = msg
+
+    if not args.no_write:
+        for run_dir in args.run_dirs:
+            run_rows = [row for row in all_rows if row["run_dir"] == str(run_dir)]
+            _persist_run_results(run_dir, args.axis, records_by_run[run_dir], run_rows)
 
     df = pd.DataFrame(all_rows)
 

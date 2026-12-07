@@ -39,7 +39,16 @@ conda run -n llm-tools python scripts/run_batch_experiments.py \
     --tag baseline
 ```
 
-執行結果會以批次與模型雙層隔離寫入 `outputs/run_YYYYMMDD_HHMMSS[_<tag>]/`，包含各模型的 `.csv` / `.json` / `.md` / `.png` / `.html`、批次配置快照 `run_config.json`，以及跨模型總表 `cross_model_summary.{csv,md}`。
+執行結果會以批次與模型雙層隔離寫入 `outputs/run_YYYYMMDD_HHMMSS[_<tag>]/`，包含各模型的 `.csv` / `.json` / `.md` / `.png` / `.html`、批次配置快照 `run_config.json`（含 `schema_version`）、產物清單 `manifest.json`，以及跨模型總表 `cross_model_summary.{csv,md}`。
+
+---
+
+## 與分析／簡報 Repo（`llm-geo-iso`）的介面契約與資產歸屬
+
+本專案作為實驗產出端（Producer），與下游分析與簡報庫 [`JunliXiao/llm-geo-iso`](https://github.com/JunliXiao/llm-geo-iso)（Consumer）以 [`docs/OUTPUT_CONTRACT.md`](docs/OUTPUT_CONTRACT.md) 作為顯性資料介面契約（目前 `schema_version: "1.0"`）：
+
+- **`corpus/`（Single Source of Truth）**：由本專案維護，`llm-geo-iso/corpus/` 由下游執行 `java tools/SyncSharedAssets.java` 單向同步取得。
+- **`docs/`（唯讀副本）**：研究規格、方法論、實證發現與契約文件以 `llm-geo-iso/docs/` 為唯一編輯來源，請勿於本專案直接手改，改由 `llm-geo-iso/tools/SyncSharedAssets.java` 單向同步更新。
 
 ---
 
@@ -48,10 +57,11 @@ conda run -n llm-tools python scripts/run_batch_experiments.py \
 ```text
 ├── README.md                          # 專案總覽與使用說明
 ├── docs/
-│   ├── MANIFOLD_EXPERIMENT_SPEC.md    # 機制同構性理論與實驗規格書
-│   ├── METHODOLOGY_GUIDE.md           # 實驗方法論與高維幾何直覺白話指南
-│   └── EMPIRICAL_FINDINGS.md          # 跨模型實證發現與機制案例分析報告
-├── corpus/                            # parallel / debiased / steering 測試語料
+│   ├── MANIFOLD_EXPERIMENT_SPEC.md    # 機制同構性理論與實驗規格書（單向同步自 llm-geo-iso）
+│   ├── METHODOLOGY_GUIDE.md           # 實驗方法論與高維幾何直覺白話指南（單向同步自 llm-geo-iso）
+│   ├── EMPIRICAL_FINDINGS.md          # 跨模型實證發現與機制案例分析報告（單向同步自 llm-geo-iso）
+│   └── OUTPUT_CONTRACT.md             # 雙 Repo 實驗產物資料介面契約（schema_version 1.0）
+├── corpus/                            # parallel / debiased / steering 測試語料（Source of Truth）
 ├── src/                               # hooks, geometry_metrics, pipeline 核心模組
 ├── scripts/                           # build_debiased_corpus, verify_corpus, run_batch_experiments
 ├── notebooks/                         # manifold_isomorphism_lab.ipynb 互動實驗室

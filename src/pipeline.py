@@ -8,8 +8,10 @@ src/pipeline.py — 多模型批次執行與結構化實驗輸出引擎
     outputs/
     └── run_YYYYMMDD_HHMMSS[_<tag>]/
         ├── run_config.json
+        ├── manifest.json
         ├── cross_model_summary.csv
         ├── cross_model_summary.md
+        ├── correctness_summary.csv / .json  (執行 eval_steering_correctness.py 後產生)
         └── <model_name>/
             ├── alignment_anchors.json
             ├── alignment_layerwise.csv / .json
@@ -29,8 +31,11 @@ src/pipeline.py — 多模型批次執行與結構化實驗輸出引擎
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import logging
+import re
+import subprocess
 import sys
 import traceback
 from dataclasses import asdict, dataclass, field
@@ -97,6 +102,8 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+OUTPUT_SCHEMA_VERSION = "1.0"
+_TRAILING_LAYER_RE = re.compile(r"^(.*?)_L(\d+)$")
 
 
 # ===========================================================================
@@ -1625,6 +1632,165 @@ def aggregate_run_summary(run_dir: Path) -> pd.DataFrame:
     return df_summary
 
 
+def _classify_manifest_artifact(run_dir: Path, file_path: Path) -> dict[str, Any]:
+    """依 docs/OUTPUT_CONTRACT.md 將單一產物檔案轉為 manifest ArtifactEntry。"""
+    rel = file_path.relative_to(run_dir)
+    parts = rel.parts
+    model_name = parts[0] if len(parts) >= 2 else "_batch_root"
+    file_type = file_path.suffix.lstrip(".").lower()
+
+    if len(parts) <= 2:
+        raw_stem = file_path.stem
+    else:
+        raw_stem = "_".join((*parts[1:-1], file_path.stem))
+
+    layer = ""
+    layer_num = ""
+    experiment_item = raw_stem
+    layer_match = _TRAILING_LAYER_RE.match(raw_stem)
+    if layer_match:
+        experiment_item = layer_match.group(1)
+        layer_num = layer_match.group(2)
+        layer = f"L{layer_num}"
+
+    is_debiased = "_debiased" in experiment_item
+    experiment_base = experiment_item.replace("_debiased", "")
+    if "_" in experiment_base:
+        experiment_group = experiment_base.split("_", 1)[0]
+    else:
+        experiment_group = experiment_base
+
+    if file_type in {"png", "html"}:
+        category = "visual"
+    elif model_name != "_batch_root" and file_path.name.startswith("steering_") and file_type in {"json", "csv"}:
+        category = "steering"
+    elif file_type == "md":
+        category = "report"
+    elif file_type == "log":
+        category = "log"
+    else:
+        category = "data"
+
+    axis_name = ""
+    if raw_stem.startswith("steering_"):
+        axis_name = raw_stem[len("steering_"):]
+
+    return {
+        "model": model_name,
+        "category": category,
+        "experiment_item": experiment_item,
+        "experiment_base": experiment_base,
+        "experiment_group": experiment_group,
+        "layer": layer,
+        "layer_num": layer_num,
+        "is_debiased": is_debiased,
+        "axis_name": axis_name,
+        "file_type": file_type,
+        "rel_path": rel.as_posix(),
+    }
+
+
+def build_run_manifest(
+    run_dir: Path,
+    *,
+    run_id: str | None = None,
+    steering_axis: str = "imperative_vs_functional",
+) -> dict[str, Any]:
+    """掃描 run_dir 內所有實驗產物並建立符合 OUTPUT_CONTRACT 1.0 之 manifest 結構。"""
+    run_dir = Path(run_dir)
+    resolved_run_id = run_id or run_dir.name
+    resolved_axis = steering_axis
+
+    config_path = run_dir / "run_config.json"
+    if config_path.exists():
+        try:
+            cfg_data = json.loads(config_path.read_text(encoding="utf-8"))
+            resolved_run_id = str(cfg_data.get("run_id") or resolved_run_id)
+            resolved_axis = str(cfg_data.get("steering_axis") or resolved_axis)
+        except Exception as exc:
+            logger.warning("讀取 run_config.json 失敗（將沿用預設值建立 manifest）：%s", exc)
+
+    excluded = {"run_config.json", "manifest.json"}
+    artifacts: list[dict[str, Any]] = []
+    for file_path in sorted(p for p in run_dir.rglob("*") if p.is_file()):
+        rel = file_path.relative_to(run_dir)
+        if len(rel.parts) == 1 and rel.name in excluded:
+            continue
+        artifacts.append(_classify_manifest_artifact(run_dir, file_path))
+
+    artifacts.sort(key=lambda item: item["rel_path"])
+    return {
+        "schema_version": OUTPUT_SCHEMA_VERSION,
+        "run_id": resolved_run_id,
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "producer": "mech-interp-manifold/src/pipeline.py",
+        "steering_axis": resolved_axis,
+        "artifacts": artifacts,
+    }
+
+
+def write_run_manifest(
+    run_dir: Path,
+    *,
+    run_id: str | None = None,
+    steering_axis: str = "imperative_vs_functional",
+) -> Path:
+    """產出並寫入 run_dir/manifest.json。"""
+    run_dir = Path(run_dir)
+    manifest = build_run_manifest(run_dir, run_id=run_id, steering_axis=steering_axis)
+    manifest_path = run_dir / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    logger.info("實驗產物清單已產出：%s（%d 項產物）", manifest_path, len(manifest["artifacts"]))
+    return manifest_path
+
+
+def _collect_git_provenance(repo_root: Path) -> tuple[str | None, bool | None]:
+    """收集目前 Git commit 短碼與工作樹是否 dirty，供 run_config.json 留存追溯資訊。"""
+    try:
+        rev = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--short=12", "HEAD"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if rev.returncode != 0:
+            return None, None
+        commit = rev.stdout.strip() or None
+
+        st = subprocess.run(
+            ["git", "-C", str(repo_root), "status", "--porcelain"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        dirty = bool(st.stdout.strip()) if st.returncode == 0 else None
+        return commit, dirty
+    except Exception:
+        return None, None
+
+
+def _compute_corpus_fingerprint(corpus_root: Path) -> str | None:
+    """計算 corpus/{parallel,debiased,steering} 內所有 .py/.java 語料的確定性 SHA-256 指紋。"""
+    corpus_root = Path(corpus_root)
+    if not corpus_root.is_dir():
+        return None
+    h = hashlib.sha256()
+    file_count = 0
+    for sub in ("parallel", "debiased", "steering"):
+        sub_dir = corpus_root / sub
+        if not sub_dir.is_dir():
+            continue
+        for p in sorted(f for f in sub_dir.rglob("*") if f.is_file()):
+            rel = p.relative_to(corpus_root)
+            if ".ipynb_checkpoints" in rel.parts or p.suffix.lower() not in {".py", ".java"}:
+                continue
+            h.update(rel.as_posix().encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes().replace(b"\r\n", b"\n"))
+            h.update(b"\0")
+            file_count += 1
+    return h.hexdigest() if file_count > 0 else None
+
+
 # ===========================================================================
 # 8. 多模型批次遍歷主控函式（run_batch_experiments）
 # ===========================================================================
@@ -1653,14 +1819,20 @@ def run_batch_experiments(
         steering_axis=cfg.steering_axis,
         sync_debiased=True,
     )
+    git_commit, git_dirty = _collect_git_provenance(PROJECT_ROOT)
+    corpus_sha256 = _compute_corpus_fingerprint(cfg.corpus_root)
 
     status_by_model: dict[str, str] = {m: "pending" for m in target_models}
 
     def _write_run_config(finished_at: str | None = None) -> None:
         snapshot = {
+            "schema_version": OUTPUT_SCHEMA_VERSION,
             "run_id": resolved_run_id,
             "started_at": started_at,
             "finished_at": finished_at,
+            "git_commit": git_commit,
+            "git_dirty": git_dirty,
+            "corpus_sha256": corpus_sha256,
             "hf_local_root": str(cfg.hf_local_root),
             "target_models": list(target_models),
             "parallel_topics_count": len(corpus.topics_raw),
@@ -1720,5 +1892,6 @@ def run_batch_experiments(
     _write_run_config(finished_at=finished_at)
 
     df_summary = aggregate_run_summary(run_dir)
+    write_run_manifest(run_dir, run_id=resolved_run_id, steering_axis=cfg.steering_axis)
     logger.info("🎉 批次實驗結束：%s | 狀態：%s", run_dir, status_by_model)
     return run_dir, df_summary
