@@ -74,3 +74,7 @@ conda run -n llm-tools python scripts/run_batch_experiments.py \
 ├── notebooks/                         # manifold_isomorphism_lab.ipynb 互動實驗室
 └── outputs/                           # 依 run_id / model_name 隔離的實驗輸出
 ```
+
+## Credits
+
+銳力科技股份有限公司

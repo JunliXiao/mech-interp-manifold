@@ -76,3 +76,7 @@ This repository acts as the experiment **Producer**, paired with [`JunliXiao/llm
 ├── notebooks/                         # manifold_isomorphism_lab.ipynb interactive lab
 └── outputs/                           # Experiment outputs isolated by run_id / model_name
 ```
+
+## Credits
+
+Regulus Technologies
