@@ -71,7 +71,7 @@
 
 ### 4.2 為什麼 `trie_prefix_tree` 是區分 T1 大模型的試金石？
 - 在全部 7 顆模型中，**唯有 T1 三顆 14B–24B 大模型**（`Mistral-24B-Base` 於 L38–L39、`Mistral-24B-Instruct` 於 L39、`Qwen2.5-Coder-14B-Instruct` 於 L43–L47）能在最深層達成 `trie_prefix_tree` 的**雙向同時命中**。
-- `Qwen3-4B-Instruct` 在峰值層拿到 `91.7%`（雙向 24 次查詢對 22 次），唯一失手的就是 `trie_prefix_tree` 的 `Py→Java` 方向；其餘模型（`Llama-3.1-8B`、`gemma-3-12b-it`、`TAIDE`）在中深層全數落空。
+- `Qwen3-4B-Instruct` 在峰值層拿到 `91.7%`（雙向 24 次查詢對 22 次），失手的是 `trie_prefix_tree` 與 `interval_merger` 的 `Py→Java` 方向（`Java→Py` 全中）；其餘模型（`Llama-3.1-8B`、`gemma-3-12b-it`、`TAIDE`）在中深層全數落空。
 - **結構原因**：拔除 `TrieNode`、`children`、`is_end` 等名稱後，Python 的動態巢狀字典（`dict[str, Node]`）與 Java 8 的 `Map<Character, Node>` 逐字元迴圈在語法樹形態上差異極大，且極易與一般圖／樹走訪混淆；必須具備足夠深且寬的表徵容量，才能在深層提煉出「字元序列路徑樹」的等價性。
 
 ### 4.3 `Py → Java` 顯著高於 `Java → Py` 的幾何不對稱性
