@@ -7,6 +7,7 @@
 - **研究短文（Project Page）**：*即將推出*（規劃為單頁圖文短文，作為主要對外研究敘事入口）
 - **線上互動簡報（GitHub Pages）**：[https://junlixiao.github.io/llm-geo-iso/presentation/index.html?lang=zh-TW](https://junlixiao.github.io/llm-geo-iso/presentation/index.html?lang=zh-TW)
 - **實驗資料、分析與簡報庫**：[JunliXiao/llm-geo-iso](https://github.com/JunliXiao/llm-geo-iso)
+- **概念反思與文獻定位**：[JunliXiao/exploitable-isomorphism](https://github.com/JunliXiao/exploitable-isomorphism)
 
 核心實驗包含三個模組（理論假說與實驗規格見 [docs/MANIFOLD_EXPERIMENT_SPEC.md](docs/MANIFOLD_EXPERIMENT_SPEC.md)；方法論與幾何直覺白話指南見 [docs/METHODOLOGY_GUIDE.md](docs/METHODOLOGY_GUIDE.md)；跨模型實證發現與機制案例分析見 [docs/EMPIRICAL_FINDINGS.md](docs/EMPIRICAL_FINDINGS.md)）：
 1. **中心化檢索與幾何對齊（Cell 2）**：對原始命名（`parallel`）與 AST 去識別化（`debiased`）語料執行逐層 Mean-Centering，計算雙向 Top-1 / Top-3 檢索、Q1–Q4 四象限餘弦相似度、子集誤差帶、逐題命中熱力圖與 Thin-QR Procrustes / CKA，並自動輸出下游三錨點層。

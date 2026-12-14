@@ -7,6 +7,7 @@ A **Mechanistic Interpretability** experiment suite investigating whether Large 
 - **Project Page**: *Coming Soon* (a concise illustrated write-up serving as the primary research narrative)
 - **Live Interactive Presentation (GitHub Pages)**: [https://junlixiao.github.io/llm-geo-iso/presentation/index.html?lang=en](https://junlixiao.github.io/llm-geo-iso/presentation/index.html?lang=en)
 - **Analysis, Archive & Presentation Repo**: [JunliXiao/llm-geo-iso](https://github.com/JunliXiao/llm-geo-iso)
+- **Conceptual Groundwork & Related Work**: [JunliXiao/exploitable-isomorphism](https://github.com/JunliXiao/exploitable-isomorphism)
 
 > **Documentation Language Note**: Detailed lab notes and the data contract under `docs/` are maintained in **Traditional Chinese** only (`MANIFOLD_EXPERIMENT_SPEC.md`, `METHODOLOGY_GUIDE.md`, `EMPIRICAL_FINDINGS.md`, `OUTPUT_CONTRACT.md`) to avoid bilingual doc drift.
 
