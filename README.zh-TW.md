@@ -70,7 +70,7 @@ conda run -n llm-tools python scripts/run_batch_experiments.py \
 │   └── OUTPUT_CONTRACT.md             # 雙 Repo 實驗產物資料介面契約（schema_version 1.0）
 ├── corpus/                            # parallel / debiased / steering 測試語料（Source of Truth）
 ├── src/                               # hooks, geometry_metrics, pipeline 核心模組
-├── scripts/                           # build_debiased_corpus, verify_corpus, run_batch_experiments, eval_steering_correctness
+├── scripts/                           # build_debiased_corpus, verify_corpus, audit_corpus_leakage, run_batch_experiments, eval_steering_correctness
 ├── notebooks/                         # manifold_isomorphism_lab.ipynb 互動實驗室
 └── outputs/                           # 依 run_id / model_name 隔離的實驗輸出
 ```

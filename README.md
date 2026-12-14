@@ -72,7 +72,7 @@ This repository acts as the experiment **Producer**, paired with [`JunliXiao/llm
 │   └── OUTPUT_CONTRACT.md             # Cross-repo output data contract (schema_version 1.0)
 ├── corpus/                            # parallel / debiased / steering corpora (Source of Truth)
 ├── src/                               # hooks, geometry_metrics, pipeline core modules
-├── scripts/                           # build_debiased_corpus, verify_corpus, run_batch_experiments, eval_steering_correctness
+├── scripts/                           # build_debiased_corpus, verify_corpus, audit_corpus_leakage, run_batch_experiments, eval_steering_correctness
 ├── notebooks/                         # manifold_isomorphism_lab.ipynb interactive lab
 └── outputs/                           # Experiment outputs isolated by run_id / model_name
 ```
